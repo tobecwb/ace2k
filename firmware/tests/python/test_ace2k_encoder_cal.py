@@ -15,6 +15,7 @@ import ace2k_encoder_cal as cal
 import ace2k_feed
 import pytest
 from test_ace2k_extras import FakeGcmd
+from test_ace2k_feed import make_ff_feed
 from test_ace2k_ff import FOLLOWING, make_ff, set_modes
 
 if TYPE_CHECKING:
@@ -1243,3 +1244,20 @@ def test_a_frames_full_is_noted_before_the_frame_is_queued() -> None:
     rig.full = 1
     rig.send_counts(rig.now)
     assert noted == [False, True] and len(sink.frames) == 2
+
+
+def test_reports_off_during_calibration_keeps_ten_hz() -> None:
+    feed, printer, mcu, module = make_ff_feed()
+    feed.set_counts_period(cal.REPORT_S)  # what a calibration run does at its start
+    module.set_counters_period(cal.REPORT_S)
+    mcu.commands.clear()
+    mcu.subscriptions["ace2k_reports_off"]({})
+    resent = {fmt.split()[0]: data[0] for fmt, data in mcu.commands if "rest_ticks" in fmt}
+    assert resent["ace2k_feed_ff_query"] == TICKS_10HZ
+    assert resent["ace2k_lane_counters_query"] == TICKS_10HZ
+    feed.set_counts_period(feed.report_period_ms / 1000.0)  # the run ends
+    module.set_counters_period(1.0)
+    mcu.commands.clear()
+    mcu.subscriptions["ace2k_reports_off"]({})
+    resent = {fmt.split()[0]: data[0] for fmt, data in mcu.commands if "rest_ticks" in fmt}
+    assert resent["ace2k_feed_ff_query"] == TICKS_1HZ

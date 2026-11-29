@@ -5,8 +5,10 @@
  * period and the deadline of the report from the tick's clock. Under the same mask it clears
  * the due flag, because a report held from before the query would leave on the terms of the new
  * grid. The tick reads the pair in the timer interrupt. Both stores happen in one step, so the
- * tick never sees the new period against the old deadline. Task context (a command handler).
- * Depends on: report.h, ace2k_board/tick.h (binding: Klipper-side code). */
+ * tick never sees the new period against the old deadline. It also registers the report with
+ * the link loss, which stops it while the host is gone (link_quiet.h). Task context (a command
+ * handler).
+ * Depends on: report.h, link_quiet_cmds.h, ace2k_board/tick.h (binding: Klipper-side code). */
 #ifndef ACE2K_REPORT_CMDS_H
 #define ACE2K_REPORT_CMDS_H
 #include <stdbool.h>

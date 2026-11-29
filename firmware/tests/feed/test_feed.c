@@ -9165,6 +9165,58 @@ TEST(each_mode_maps_to_its_led_pattern)
     }
 }
 
+/* The final event of a feed of `length_um` at `speed_um_s` on lane 1: the pulses a tick and the
+ * count step every fourth tick drive the strand; the polarity the lane starts with is the
+ * caller's. Returns the event, with the lane's polarity left for the caller to read. */
+static struct ace2k_feed_event run_feed_to_event(struct world *w, uint32_t length_um,
+                                                 uint32_t speed_um_s, int ticks, int count_step)
+{
+    ASSERT_EQ(ace2k_feed_start(&w->feed, 0, ACE2K_FEED_CMD_FEED, length_um, speed_um_s, 7, w->now),
+              ACE2K_FEED_ACCEPTED);
+    paced(w, ticks, 4, 4, count_step);
+    struct ace2k_feed_event e;
+    ASSERT_TRUE(pop(w, &e));
+    return e;
+}
+
+/* The report in issue #22: a stuck strand on a lane whose polarity is still unknown trips as on
+ * a lane that knows it. The twin runs the same feed on a normal lane. */
+TEST(reversed_unit_stuck_strand_trips)
+{
+    struct world twin;
+    world_init(&twin);
+    struct ace2k_feed_event expect = run_feed_to_event(&twin, 100000, 30000, 600, 0);
+    ASSERT_TRUE(expect.kind != ACE2K_FEED_DONE);
+
+    struct world w;
+    world_init(&w);
+    ace2k_lane_polarity_assume(&w.lane, 0, ACE2K_LANE_POLARITY_UNKNOWN);
+    struct ace2k_feed_event e = run_feed_to_event(&w, 100000, 30000, 600, 0);
+    ASSERT_EQ(e.kind, expect.kind);
+    ASSERT_EQ(e.mode, expect.mode);
+    ASSERT_EQ(ace2k_lane_polarity(&w.lane, 0), ACE2K_LANE_POLARITY_UNKNOWN);
+    ASSERT_TRUE(!w.run[0]);
+}
+
+/* The report's lane-2 feed: 1 mm at 9 mm/s with the encoder counting -1 on an unknown lane ends
+ * done, as it does on a normal lane with +1, not in a timeout. */
+TEST(reversed_unit_short_feed_done)
+{
+    struct world twin;
+    world_init(&twin);
+    struct ace2k_feed_event expect = run_feed_to_event(&twin, 1000, 9000, 40, 1);
+    ASSERT_EQ(expect.kind, ACE2K_FEED_DONE);
+
+    struct world w;
+    world_init(&w);
+    ace2k_lane_polarity_assume(&w.lane, 0, ACE2K_LANE_POLARITY_UNKNOWN);
+    struct ace2k_feed_event e = run_feed_to_event(&w, 1000, 9000, 40, -1);
+    ASSERT_EQ(e.kind, expect.kind);
+    ASSERT_EQ(e.mode, ACE2K_FEED_FEEDING);
+    ASSERT_TRUE(e.filament_um > 0);
+    ASSERT_TRUE(!w.run[0]);
+}
+
 // NOLINTNEXTLINE(readability-identifier-naming)
 int main(int argc, char **argv)
 {

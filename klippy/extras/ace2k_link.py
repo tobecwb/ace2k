@@ -38,10 +38,12 @@ class EnvState(TypedDict):
 
 
 LANES = 4
-SENSORS_REPORT_S = 0.1
-ENV_REPORT_S = 1.0
+SENSORS_REPORT_S = 1.0  # the switches' safety net; the unit's sensor events carry the changes
+SENSORS_REPORT_FAST_S = 0.1  # no stop on the plunger: the host makes its taut stops from reports
+SLOW_REPORT_S = 5.0  # reports that no move waits on
+ENV_REPORT_S = SLOW_REPORT_S
 LANE_REPORT_S = 1.0
-MAINS_REPORT_S = 1.0
+MAINS_REPORT_S = SLOW_REPORT_S
 LANE_ALL = 255  # the lane index that means "every lane" in ace2k_lane_counters_reset
 PAIR = 2  # a message says "both" for two lanes, and "all" for more
 FORMAT_MISMATCH = "format mismatch"  # in the parser's text when a name has another format

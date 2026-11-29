@@ -73,6 +73,10 @@ HEALTH_RUN = "ace2k_health_run"
 LINK_GAP_QUERY = "ace2k_link_gap_query"
 LINK_GAP_STATE = "ace2k_link_gap_state max_ms=%u lost_ms=%u"
 LINK_GAP_CLEAR = "ace2k_link_gap_clear"
+# The feed-forward bases that the unit ignored as invalid since boot. An image from before this
+# release has no such query: it shut down on such a base.
+BASE_REJECTED_QUERY = "ace2k_feed_base_rejected_query"
+BASE_REJECTED_STATE = "ace2k_feed_base_rejected_state count=%u"
 # The bits of the self-test, in the order of the firmware (see "Health bits" in docs/protocol.md).
 HEALTH_BITS = [
     "ntc_left",
@@ -136,6 +140,9 @@ class Health(TypedDict):
     and ``link_lost_ms`` the silence that the unit takes for a lost link. Both are None before the
     first answer, after a read whose silence query went unanswered (the verdict of that read
     stands), and always on an image that does not measure the silence.
+    ``base_rejected`` is the count of feed-forward bases that the unit ignored as invalid since its
+    boot (a damaged frame, or a host bug). None on the same terms as the silence, and always on an
+    image that does not count them.
     The keys are read by name, which vulture does not see. The noqa on a key says so.
     """
 
@@ -147,6 +154,7 @@ class Health(TypedDict):
     stale: bool  # noqa: V107
     link_gap_ms: int | None  # noqa: V107
     link_lost_ms: int | None  # noqa: V107
+    base_rejected: int | None  # noqa: V107
 
 
 def bit_names(mask: int) -> list[str]:
@@ -177,6 +185,7 @@ class UnitHealth:
             stale=False,
             link_gap_ms=None,
             link_lost_ms=None,
+            base_rejected=None,
         )
         self.health_poll_failures = 0
         self.health_rerun_post_ms: int | None = None  # the pass read before the last RUN=1
@@ -189,6 +198,8 @@ class UnitHealth:
         # Built at connect for an image that measures the silence on the link. None otherwise.
         self.link_gap_query: QueryCommand | None = None
         self.link_gap_clear_cmd: Command | None = None
+        # Built at connect for an image that counts the ignored bases. None otherwise.
+        self.base_rejected_query: QueryCommand | None = None
 
     def _init_health_timers(self) -> None:
         """Create the timer for the re-read after RUN=1, and the mutex for the queries.
@@ -206,6 +217,7 @@ class UnitHealth:
         self.health_clear_cmd = self.mcu.lookup_command(HEALTH_CLEAR)
         self.health_run_cmd = self.mcu.lookup_command(HEALTH_RUN)
         self._build_link_gap()
+        self._build_base_rejected()
 
     def _build_link_gap(self) -> None:
         """Build the query and the clear of the longest silence, if the image has them.
@@ -218,6 +230,16 @@ class UnitHealth:
             return
         self.link_gap_query = self.mcu.lookup_query_command(LINK_GAP_QUERY, LINK_GAP_STATE)
         self.link_gap_clear_cmd = self.mcu.lookup_command(LINK_GAP_CLEAR)
+
+    def _build_base_rejected(self) -> None:
+        """Build the query of the ignored bases, if the image has it, as for the silence."""
+        if not probe_optional(self.printer, self.mcu, self.section, BASE_REJECTED_STATE):
+            return
+        if self.mcu.try_lookup_command(BASE_REJECTED_QUERY) is None:
+            return
+        self.base_rejected_query = self.mcu.lookup_query_command(
+            BASE_REJECTED_QUERY, BASE_REJECTED_STATE
+        )
 
     def _send_health_clear(self) -> None:
         """Clear the latched faults, and the longest silence with them."""
@@ -344,6 +366,7 @@ class UnitHealth:
                 self._health_unknown()
                 raise
             gap = self._query_link_gap()
+            rejected = self._query_base_rejected()
             # post_ms is the tick of the last full evaluation of the firmware. 0 means none has run
             # yet (the first runs 2 s after boot), so `now` says nothing: ok is None and failing
             # is [].
@@ -357,18 +380,31 @@ class UnitHealth:
                 stale=False,
                 link_gap_ms=None if gap is None else gap["max_ms"],
                 link_lost_ms=None if gap is None else gap["lost_ms"],
+                base_rejected=rejected,
             )
             return self.health
 
-    def _query_link_gap(self) -> Params | None:
-        """Ask for the longest silence, or return None without the query or without an answer."""
-        if self.link_gap_query is None:
+    def _ask_optional(self, query: QueryCommand | None, what: str) -> Params | None:
+        """Ask an optional query, or return None without it or without an answer."""
+        if query is None:
             return None
         try:
-            return ask(self.printer, self.mcu, self.link_gap_query, (), "link gap")
+            return ask(self.printer, self.mcu, query, (), what)
         except NoAnswerError as e:
             logging.warning("%s %s", self.head(), e)
             return None
+
+    def _query_link_gap(self) -> Params | None:
+        """Ask for the longest silence, or return None without the query or without an answer."""
+        return self._ask_optional(self.link_gap_query, "link gap")
+
+    def _query_base_rejected(self) -> int | None:
+        """Ask for the ignored bases, or return None without the query or without an answer."""
+        params = self._ask_optional(self.base_rejected_query, "ignored bases")
+        if params is None:
+            return None
+        count: int = params["count"]
+        return count
 
     cmd_ACEK_HEALTH_help = (
         "Report the self-test (RUN=1 re-runs it, CLEAR=1 clears the latched faults)"
@@ -406,6 +442,7 @@ class UnitHealth:
             f"failed since boot or last clear: {latched}",
             f"last reset: {h['reset_cause']}{when}",
             self._link_gap_line(h),
+            *self._base_rejected_lines(h),
         ]
         gcmd.respond_info("\n".join(lines))
 
@@ -445,3 +482,11 @@ class UnitHealth:
             f"longest host silence since boot or last clear: {h['link_gap_ms']} ms"
             f" (the link is lost at {h['link_lost_ms']} ms)"
         )
+
+    def _base_rejected_lines(self, h: Health) -> list[str]:
+        """The feed-forward bases that the unit ignored as invalid since its boot, if it counts."""
+        if self.base_rejected_query is None:
+            return []
+        if h["base_rejected"] is None:
+            return ["invalid feed-forward rates ignored: unknown (no answer from the unit)"]
+        return [f"invalid feed-forward rates ignored since boot: {h['base_rejected']}"]

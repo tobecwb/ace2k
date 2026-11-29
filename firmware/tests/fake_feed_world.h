@@ -68,6 +68,9 @@ static inline void world_init_at(struct world *w, uint32_t start_ms)
     w->in.insert = 0x01;
     w->in.rest = 0x0F;
     ace2k_lane_init(&w->lane, &w_ops, w);
+    for (uint8_t i = 0; i < ACE2K_LANE_COUNT; i++) {
+        ace2k_lane_polarity_assume(&w->lane, i, ACE2K_LANE_POLARITY_NORMAL);
+    }
     ace2k_feed_init(&w->feed, &w->lane);
     w->feed.load.auto_load = false; /* the automatic load's own test arms it */
     ace2k_lane_tick(&w->lane, w->now, true);

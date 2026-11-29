@@ -86,3 +86,17 @@ uint16_t ace2k_encoder_read(uint8_t lane)
 {
     return lane < ACE2K_LANE_COUNT ? (uint16_t)encoder_tim[lane]->CNT : 0;
 }
+
+// Inverting input 1's polarity reverses the direction of the count. It is for the bench test only.
+// ace2k_encoder_init writes CCER afresh at every boot, so the inversion never outlives a reset.
+void ace2k_encoder_invert(uint8_t lane, bool invert)
+{
+    if (lane >= ACE2K_LANE_COUNT) {
+        return;
+    }
+    if (invert) {
+        encoder_tim[lane]->CCER |= TIM_CCER_CC1P;
+    } else {
+        encoder_tim[lane]->CCER &= ~TIM_CCER_CC1P;
+    }
+}

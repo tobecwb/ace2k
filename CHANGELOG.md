@@ -1,16 +1,79 @@
 # Changelog
 
-## Unreleased
+## v0.17.0 — 2026-11-29
 
-The dryer reports the length of the running cycle again, as the factory firmware does
-(PR #19, by cvitePro).
+This release fixes a dryer that stops with `fault (response)` on 230 V mains (issue #17) and a
+unit whose encoder counts the wrong way round (issue #22). It also cuts the traffic the unit sends
+on the shared link (issue #20), and the dryer shows the length of its cycle again (PR #19, by
+cvitePro). It includes everything in v0.17.0-alpha.1, below. The host interface grows to
+version 30. Install the `ace2k` host and the `ace2k-u1` adapter v0.8.0 together.
 
-- The dryer's status has a new field, `duration`: the minutes the running cycle was asked for. It
-  is `None` when no cycle runs.
-- `ACEK_STATUS` shows the time left against it, for example `1 h 30 min left of 4 h`.
-- The host reads the value from the unit with the new command `ace2k_dryer_total_query`. So cycles
-  of the humidity and print modes show it too.
-- An older image does not have this command. The status then shows the time left alone.
+### Fixed
+
+- **The dryer learns its heater's rate, now up to 140.** The alpha below learns the rate of each
+  unit's own heater, so a stronger heater no longer trips the `response` protection. Its maximum
+  rises from 105 to 140 m°C/s per %. A unit on 220 V learned and stored 97, close to 105. The rate
+  grows with the square of the mains voltage. A unit on 230 V or more would reach about 105, learn
+  again every cycle and never store its rate. A cycle whose first 60 s fired too little duty to
+  learn from is judged at the maximum. That case is now judged at 140 instead of 105, on every
+  unit. Flashing erases the stored rate, so the unit learns it again.
+- **Each lane learns its encoder's sign.** Issue #22 showed a unit whose filament encoder counts
+  the wrong way round, so short feeds timed out. The unit now decides each lane's polarity by
+  itself, from the first 8 counts (about 10 mm) of the lane's own motor travel, and corrects a
+  reversed lane. Until then it judges travel by absolute value, as the original firmware does. The
+  decision is in RAM only and is made again at every boot. `ACEK_STATUS` ends the lane line with
+  `polarity=<state>` once it is known, and the log says each decision once.
+- **An invalid feed-forward rate no longer shuts the unit down.** The unit now ignores a rate
+  update it cannot take, counts it, and keeps the last rate until the next update. Before, it shut
+  down, and the print stopped with it. `ACEK_HEALTH` shows the count. Other commands still shut
+  the unit down on a value out of range.
+
+### Changed
+
+- **Less traffic from the unit.** The unit now sends fewer reports on its own. The sensors report
+  once a second on an image with the stop on the plunger. The environment, mains, airflow, dryer
+  and rfid reports come every 5 seconds. The feed follows `feed_report_hz`, every second by
+  default. The lane counters still report every second. Between sensor reports, the host updates
+  each lane's switches from the unit's sensor events, so a change shows as it happens. The unit
+  sends about two thirds fewer bytes on its own. That figure is an estimate from the report sizes.
+  After `ACEK_DRY` or a stop the console answers at once, but the dryer card, `ACEK_STATUS` and the
+  manual fans show the old state for up to 5 s.
+- **The unit goes quiet without its host.** After 3 seconds without a valid frame from the host,
+  the unit turns its periodic reports off, as at boot. Events keep coming. 3 seconds after the host
+  is back, the unit sends one new frame, `ace2k_reports_off`. It repeats it every second until the
+  host asks for its reports again. A reconnect no longer finds the unit reporting at the old
+  periods. Those reports could leave a unit's clock estimate wrong for minutes.
+- **The host asks for the reports again after a loss.** When the unit sends `ace2k_reports_off`,
+  every module asks for its reports again at the period it wants now. One log line says so.
+- **A report period has a floor of 100 ms.** A report asked for more often than every 100 ms now
+  comes every 100 ms. Before, a faulty host could ask for a report every few milliseconds and fill
+  the shared link.
+
+### Added
+
+- **The cycle's total.** The dryer's status has a new field, `duration`: the minutes the running
+  cycle was asked for. It is `None` when no cycle runs. `ACEK_STATUS` shows the time left against
+  it, for example `1 h 30 min left of 4 h`. The host reads it from the unit with the new command
+  `ace2k_dryer_total_query`, so cycles of the humidity and print modes show it too. On an older
+  image the status shows the time left alone.
+- **`ACEK_ENCODER_TEST_INVERT LANE=<1-4> INVERT=<0|1>`.** It flips one lane's encoder count, for a
+  bench test of the polarity. It is a G-code error, so a macro stops, when the image lacks the
+  command or the lane is moving or busy.
+
+### For host modules
+
+- **The host interface is version 30.** The status gains `feed_reports`,
+  `health.base_rejected`, `dryer.duration` and `lanes[n].encoder_polarity` (`None`, `"unknown"`,
+  `"normal"` or `"reversed"`). The dryer's `gain` and `gain_source` came with v0.17.0-alpha.1,
+  which kept version 29 ([`protocol.md`](docs/protocol.md#host-interface), "Host interface").
+- **The firmware dictionary grows.** `ace2k_lane_polarity_query` answers `ace2k_lane_polarity`,
+  which the unit also sends by itself when a lane's state changes. `ace2k_lane_encoder_invert`
+  answers `ace2k_lane_encoder_invert_response`. `ace2k_dryer_total_query` answers
+  `ace2k_dryer_total`. `ace2k_feed_base_rejected_query` answers `ace2k_feed_base_rejected_state`.
+  `ace2k_reports_off` is a new frame from the unit.
+- **An older host with this image** has no reports after a stall of 3 s or more until it
+  reconnects, and it logs the unknown frame once a second until then. Update the host with the
+  image.
 
 ## v0.17.0-alpha.1 — 2026-11-24
 
@@ -37,8 +100,8 @@ tripped it 35–40 s into each cycle.
 ### Added
 
 - **`ACEK_DRY_FORGET`.** It forgets the stored rate, and the next cycle learns it again. Use it
-  after you change the heater or clear a blocked duct. It is refused while a cycle is drying. A
-  fault never forgets the rate.
+  after you change the heater or clear a blocked duct. It is refused while a cycle is starting or
+  heating. A fault never forgets a stored rate.
 - **`ACEK_DRYER_LOG` shows the rate.** One line says the rate and whether it is stored.
 
 ### Known limits

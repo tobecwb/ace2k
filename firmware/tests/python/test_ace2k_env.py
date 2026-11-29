@@ -143,6 +143,6 @@ def test_out_of_range_invokes_shutdown() -> None:
     assert printer.shutdowns and "ace_a_chamber" in printer.shutdowns[0]
 
 
-def test_the_report_period_is_one_second() -> None:
+def test_the_report_period_is_five_seconds() -> None:
     obj, printer, seen = make("ptc_left")
-    assert obj.get_report_time_delta() == 1.0
+    assert obj.get_report_time_delta() == 5.0

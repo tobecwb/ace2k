@@ -159,7 +159,8 @@ Prints the unit's state on the console:
 - on the next line, `uid` and the unit's identifier, the value for the `uid:` key of its section
   ([features.md](features.md#several-units)); absent on a firmware built without it;
 - one line per lane: the insert switch with its millivolt reading and band, the empty reading, the
-  buffer's rest and pushed switches, the encoder in mm, the motor tach count;
+  buffer's rest and pushed switches, the encoder in mm, the motor tach count, and, once the unit has
+  decided it, the encoder's polarity (`polarity=normal` or `polarity=reversed`);
 - the feed, tag and dryer lines, and the dryer's mode line, when the firmware carries them; for each extruder that several
   lanes feed, a line naming its lanes and the active one (`extruder: lanes 1, 2 — active lane 1`,
   or `active none (ACEK_LANE_ACTIVE)`). Each lane's feed line ends with `follow=`: the follow's
@@ -175,8 +176,9 @@ Prints the unit's state on the console:
 - the PTC, chamber, humidity and supply readings.
 
 The same data is in `printer.ace2k` for macros. `printer.ace2k.sensors_reports` counts the
-sensor reports received since Klipper started (10 a second on a proven link). It tells two
-readings of the switches apart: a reading with the same count is the same report.
+sensor reports received since Klipper started (one a second on an image with the stop on the
+plunger, ten a second on an older image without it). It tells two
+reports apart. Between two reports the switches can still change, from the unit's sensor events.
 
 No parameters. No refusals of its own.
 
@@ -193,7 +195,10 @@ takes for a lost link: `longest host silence since boot or last clear: 1020 ms (
 at 3000 ms)`. An image without the measure reads `n/a`. Klipper asks the unit's clock about once
 a second, so a value near 1000 ms is the normal one; a value close to the lost window is a host
 that came near to a lost link. A silence the unit lived through while Klipper itself restarted
-counts too, so clear it once Klipper is connected before measuring. `RUN=1` runs the test again.
+counts too, so clear it once Klipper is connected before measuring. On an image that counts them,
+one more line gives the feed-forward rates the unit ignored as invalid since its boot:
+`invalid feed-forward rates ignored since boot: 0`. Anything but 0 points at damaged frames on the
+link, or at a host bug. `RUN=1` runs the test again.
 `CLEAR=1` clears the latched faults and the longest silence, then reports. A clear sets the
 latched faults to what the last pass fails. So with both, `CLEAR=1 RUN=1`, the order is: run the test, read the new result,
 then clear. A new pass that is good then reads `none`, and one that fails keeps only its own
@@ -217,7 +222,10 @@ Refused when:
   does not answer the first read.
 
 Without `RUN`, a query the unit does not answer is not an error. The verdict then reads
-`unknown (no answer from the unit)`.
+`unknown (no answer from the unit)`. The line of the longest silence and the line of the ignored
+feed-forward rates read the same way:
+`longest host silence: unknown (no answer from the unit)` and
+`invalid feed-forward rates ignored: unknown (no answer from the unit)`.
 
 ```
 ACEK_HEALTH RUN=1
@@ -244,6 +252,32 @@ A firmware that takes the reset without confirming it answers
 
 ```
 ACEK_COUNTERS_RESET LANE=2
+```
+
+### `ACEK_ENCODER_TEST_INVERT`
+
+A bench test of the encoder polarity ([hardware.md](hardware.md#counters)). It flips
+the sign of one lane's encoder count and makes the lane learn its polarity again. The unit should
+then report `reversed` for that lane and run every move as before. `INVERT=0` puts the count back,
+and the lane learns `normal` again. The inversion is in RAM only, so a power cycle clears it.
+
+| Parameter | Default | Range | Meaning |
+|---|---|---|---|
+| `LANE` | required | 1–4 | the lane to invert |
+| `INVERT` | required | 0 or 1 | 1 flips the count, 0 puts it back |
+
+Answers `ace2k: encoder invert accepted (lane N)`.
+
+Refused when:
+
+- `ace2k: encoder invert refused (lane busy)`: the lane is moving or busy in a feed mode. Try
+  again with the lane idle;
+- `ace2k: this firmware lacks the encoder invert command` (an older image).
+
+A refusal is a G-code error, as for `ACEK_COUNTERS_RESET`. A macro stops at it.
+
+```
+ACEK_ENCODER_TEST_INVERT LANE=1 INVERT=1
 ```
 
 ### `ACEK_CALIBRATION_SAVE`
@@ -965,6 +999,9 @@ table prints `reason N`.
 ACEK_DRY TEMP=55 DURATION=4h
 ```
 
+After `ACEK_DRY` or `ACEK_DRY_STOP`, the console answers at once. The dryer card and `ACEK_STATUS`
+show the old state for up to 5 s, because the unit reports the dryer's state every 5 s.
+
 While a cycle is in `starting` or `heating`, `printer.ace2k.dryer.duration` holds the minutes it
 was asked for, and `ACEK_STATUS` prints the time left against it: `1 h 30 min left of 4 h`. The
 value comes from the unit, so it is there for a cycle of the humidity or the print mode too. It is
@@ -1000,16 +1037,18 @@ Prints the unit's dryer log:
 
 - cycles started and completed, and faults;
 - hours of heating, and the energy estimate at `heater_watts` (default 360 W);
+- the heater rate of the unit, on one line: `heater rate: N m°C/s per % (stored)`,
+  `heater rate: N m°C/s per % (learned this cycle, not stored yet)`, `heater rate: learning`,
+  `heater rate: none stored; the next cycle learns it`,
+  `heater rate: unknown (the unit did not answer)`, or, for a source this host does not know,
+  `heater rate: N m°C/s per % (source N)`. The rate is what the `response` protection judges the
+  heater against. A unit learns it in the first 60 s of a cycle and stores it after the first cycle
+  that ends clean. At 127 V it reads 35, the floor. Once a cycle ends, the line describes that
+  cycle. `learning` means it stopped inside the first 60 s. `learned this cycle, not stored yet`
+  means it ended before it could store, or a fault dropped its rate. In both cases the cycle stored
+  nothing, and the next cycle learns again;
 - a note if the thermal cutout tripped;
 - the last eight faults or interrupted cycles, with their temperatures.
-- the heater rate of the unit, on one line: `heater rate: N m°C/s per % (stored)`,
-  `heater rate: N m°C/s per % (learned this cycle, not stored yet)`, `heater rate: learning` or
-  `heater rate: none stored; the next cycle learns it`. The rate is what the `response` protection
-  judges the heater against. A unit learns it in the first 60 s of a cycle and stores it after
-  the first cycle that ends clean. At 127 V it reads 35, the floor. Once a cycle ends, the line
-  describes that cycle. `learning` means it stopped inside the first 60 s. `learned this cycle, not
-  stored yet` means it ended before it could store, or a fault dropped its rate. In both cases the
-  cycle stored nothing, and the next cycle learns again.
 
 If the log changes while it is read, the read is repeated, up to three times.
 
@@ -1024,13 +1063,18 @@ ACEK_DRYER_LOG
 
 Forgets the heater rate that the unit learned and stored. Use it after you found a blocked duct, or
 when you moved the unit to another mains supply. The next cycle learns the rate again. A fault
-never forgets it, and a reflash always does.
+never forgets a stored rate, and a reflash always does.
 
 No parameters. It answers `ace2k: dryer rate forgotten; the next cycle learns it again`. It also
-answers this when nothing was stored. It is refused while a cycle is starting or heating, with
-`ace2k: dryer forget refused: a cycle is drying — forget once it stops`. Stop the cycle first.
-On a firmware that does not learn the rate it says
-`ace2k: this firmware does not learn the dryer's rate`.
+answers this when nothing was stored.
+
+Refused:
+
+- `ace2k: dryer forget refused: a cycle is drying — forget once it stops`, while a cycle is
+  starting or heating. Stop the cycle first;
+- `ace2k: this firmware does not learn the dryer's rate` (an older image);
+- `ace2k: firmware built without CONFIG_ACE2K_HEAT` or `CONFIG_ACE2K_DRYER`;
+- `ace2k: ...: no answer from the unit; check the link (...)`.
 
 ```
 ACEK_DRY_FORGET

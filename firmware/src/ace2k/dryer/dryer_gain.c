@@ -12,6 +12,7 @@
  * the page) and from the command layer (the forget, the query). Integers only.
  * Depends on: dryer.h, dryer_internal.h. */
 #include "dryer/dryer.h"
+#include "core/util.h"
 #include "dryer/dryer_internal.h"
 
 #define GAIN_PCT 100
@@ -20,8 +21,8 @@ void ace2k_dryer_gain_init(struct ace2k_dryer *self)
 {
     struct ace2k_dryer_gain *g = &self->gain;
     *g = (struct ace2k_dryer_gain){ 0 };
-    g->rate = self->log->gain_mc_s_per_pct;
-    g->source = g->rate != 0U ? ACE2K_DRYER_GAIN_STORED : ACE2K_DRYER_GAIN_NONE;
+    g->rate_mc_s_per_pct = self->log->gain_mc_s_per_pct;
+    g->source = g->rate_mc_s_per_pct != 0U ? ACE2K_DRYER_GAIN_STORED : ACE2K_DRYER_GAIN_NONE;
 }
 
 void ace2k_dryer_gain_begin(struct ace2k_dryer *self)
@@ -33,17 +34,12 @@ void ace2k_dryer_gain_begin(struct ace2k_dryer *self)
     g->pending = pending;
     g->pending_gen = pending_gen;
     if (self->log->gain_mc_s_per_pct != 0U) {
-        g->rate = self->log->gain_mc_s_per_pct;
+        g->rate_mc_s_per_pct = self->log->gain_mc_s_per_pct;
         g->source = ACE2K_DRYER_GAIN_STORED;
         return;
     }
     g->source = ACE2K_DRYER_GAIN_LEARNING;
     g->sides_ok = true;
-}
-
-uint8_t ace2k_dryer_gain_rate(const struct ace2k_dryer *self)
-{
-    return self->gain.rate;
 }
 
 void ace2k_dryer_gain_learn(struct ace2k_dryer *self, int32_t rise_mc, int32_t duty_pct_s)
@@ -52,15 +48,13 @@ void ace2k_dryer_gain_learn(struct ace2k_dryer *self, int32_t rise_mc, int32_t d
     if (duty_pct_s < ACE2K_DRYER_GAIN_MIN_DUTY_PCT_S || rise_mc <= 0) {
         return; /* too little heat went in for the ratio to mean anything */
     }
-    g->counted = true;
-    int64_t num = (int64_t)rise_mc * ACE2K_DRYER_GAIN_MARGIN_PCT;
-    int64_t den = (int64_t)duty_pct_s * GAIN_PCT;
-    int64_t ratio = (num + den - 1) / den; /* rounded up */
-    if (ratio > UINT16_MAX) {
-        ratio = UINT16_MAX;
-    }
-    if (ratio > g->best) {
-        g->best = (uint16_t)ratio;
+    /* rise is a few tens of °C in m°C (heat's 85 °C fault bounds it) and duty is at least
+     * MIN_DUTY: the ratio is under a thousand and every product fits int32_t. */
+    int32_t num = rise_mc * ACE2K_DRYER_GAIN_MARGIN_PCT;
+    int32_t den = duty_pct_s * GAIN_PCT;
+    int32_t ratio = (num + den - 1) / den; /* rounded up, at least 1 */
+    if (ratio > g->best_mc_s_per_pct) {
+        g->best_mc_s_per_pct = (uint16_t)ratio;
     }
 }
 
@@ -68,20 +62,29 @@ void ace2k_dryer_gain_finish(struct ace2k_dryer *self)
 {
     struct ace2k_dryer_gain *g = &self->gain;
     g->source = ACE2K_DRYER_GAIN_LEARNED;
-    if (!g->counted) {
-        g->rate = ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT; /* nothing measured: the maximum, unstored */
-        g->capped = true;
+    if (g->best_mc_s_per_pct == 0U) {                             /* no window counted */
+        g->rate_mc_s_per_pct = ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT; /* the maximum, unstored */
         return;
     }
-    uint16_t rate = g->best;
-    if (rate < ACE2K_DRYER_GAIN_FLOOR_MC_S_PER_PCT) {
-        rate = ACE2K_DRYER_GAIN_FLOOR_MC_S_PER_PCT;
+    g->rate_mc_s_per_pct =
+        (uint8_t)ace2k_clamp_i32((int32_t)g->best_mc_s_per_pct, ACE2K_DRYER_GAIN_FLOOR_MC_S_PER_PCT,
+                                 ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT);
+}
+
+/* One full window of the response rule: the rate to judge it with, or 0 while the unit still
+ * learns. since_ms is the time in HEATING; the learning ends at GAIN_LEARN. */
+uint8_t ace2k_dryer_gain_window(struct ace2k_dryer *self, int32_t rise_mc, int32_t duty_pct_s,
+                                uint32_t since_ms)
+{
+    const struct ace2k_dryer_gain *g = &self->gain;
+    if (g->rate_mc_s_per_pct == 0U) {
+        if (since_ms < ACE2K_DRYER_GAIN_LEARN_MS) {
+            ace2k_dryer_gain_learn(self, rise_mc, duty_pct_s);
+            return 0U;
+        }
+        ace2k_dryer_gain_finish(self);
     }
-    if (rate > ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT) {
-        rate = ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT;
-    }
-    g->rate = (uint8_t)rate;
-    g->capped = g->best >= ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT;
+    return g->rate_mc_s_per_pct;
 }
 
 /* The first reach is followed from the entry into HEATING, learning included, and the sides from
@@ -90,10 +93,10 @@ void ace2k_dryer_gain_track(struct ace2k_dryer *self, const struct ace2k_dryer_i
                             uint32_t now_ms)
 {
     struct ace2k_dryer_gain *g = &self->gain;
-    bool learns =
-        (bool)(g->source == ACE2K_DRYER_GAIN_LEARNING || g->source == ACE2K_DRYER_GAIN_LEARNED);
-    /* A rate in the log, stored or still pending, ends the tracking: the store happens once. */
-    if (!learns || g->capped || self->log->gain_mc_s_per_pct != 0U) {
+    /* A rate in the log, stored or still pending, ends the tracking: the store happens once. A
+     * rate at the maximum is the capped one: never stored. */
+    if (g->rate_mc_s_per_pct == ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT ||
+        self->log->gain_mc_s_per_pct != 0U) {
         return;
     }
     if (!g->reached && ace2k_dryer_hotter_mc(in) >= ace2k_dryer_drive_mc(self)) {
@@ -110,10 +113,21 @@ void ace2k_dryer_gain_track(struct ace2k_dryer *self, const struct ace2k_dryer_i
         ace2k_time_since(now_ms, g->reached_ms) < ACE2K_DRYER_GAIN_CLEAN_MS) {
         return;
     }
-    self->log->gain_mc_s_per_pct = g->rate;
+    self->log->gain_mc_s_per_pct = g->rate_mc_s_per_pct;
     ace2k_dryer_log_mark(self);
     g->pending = true;
     g->pending_gen = self->log_gen;
+}
+
+/* The page took generation: a candidate written into the log at that generation or before is on
+ * the page. */
+void ace2k_dryer_gain_stored(struct ace2k_dryer *self, uint32_t generation)
+{
+    struct ace2k_dryer_gain *g = &self->gain;
+    if (g->pending && (int32_t)(generation - g->pending_gen) >= 0) {
+        g->pending = false; /* the candidate rate is on the page */
+        g->source = ACE2K_DRYER_GAIN_STORED;
+    }
 }
 
 void ace2k_dryer_gain_fault(struct ace2k_dryer *self)
@@ -136,16 +150,19 @@ enum ace2k_dryer_refusal ace2k_dryer_gain_forget(struct ace2k_dryer *self)
         return ACE2K_DRYER_BUSY;
     }
     struct ace2k_dryer_gain *g = &self->gain;
+    bool held = (bool)(self->log->gain_mc_s_per_pct != 0U || g->pending);
     self->log->gain_mc_s_per_pct = 0U;
     g->pending = false;
-    g->rate = 0U;
+    g->rate_mc_s_per_pct = 0U;
     g->source = ACE2K_DRYER_GAIN_NONE;
-    ace2k_dryer_log_mark(self);
+    if (held) {
+        ace2k_dryer_log_mark(self); /* nothing held: no page write for nothing */
+    }
     return ACE2K_DRYER_OK;
 }
 
 void ace2k_dryer_gain_get(const struct ace2k_dryer *self, uint16_t *gain, uint8_t *source)
 {
-    *gain = self->gain.rate;
+    *gain = self->gain.rate_mc_s_per_pct;
     *source = self->gain.source;
 }

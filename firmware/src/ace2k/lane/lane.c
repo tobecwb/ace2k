@@ -319,6 +319,43 @@ static void split_tach(struct ace2k_lane_counters *l, uint32_t fg)
     l->fg_split = fg;
 }
 
+/* Adds one tick's raw delta to the lane's count by its polarity.  Until the lane has decided, a
+ * move counts the absolute value of the raw travel from its start, so it ends at its length with
+ * either wiring, and the evidence along the commanded direction decides the polarity.  Noise that
+ * returns to where it was gains nothing.  With no move there is no direction to judge by: the raw
+ * delta counts as it comes and no evidence builds. */
+static void count_encoder(struct ace2k_lane *self, uint8_t lane, int16_t delta)
+{
+    struct ace2k_lane_counters *l = &self->lane[lane];
+    switch (l->polarity) {
+    case ACE2K_LANE_POLARITY_NORMAL:
+        l->encoder_count += delta;
+        return;
+    case ACE2K_LANE_POLARITY_REVERSED:
+        l->encoder_count -= delta;
+        return;
+    default:
+        break;
+    }
+    if (!l->move.active) {
+        /* After an unknown-polarity move ends below the threshold, encoder_count keeps the
+         * absolute-value form, and the raw deltas that follow add onto it. */
+        l->encoder_count += delta;
+        return;
+    }
+    int32_t dir = l->move.reverse ? -1 : 1;
+    l->move.raw += delta;
+    l->polarity_evidence += dir * delta;
+    l->encoder_count = l->move.enc_start + (dir * (int32_t)ace2k_abs_i32(l->move.raw));
+    if (l->polarity_evidence >= ACE2K_LANE_POLARITY_EVIDENCE_COUNTS) {
+        l->polarity = ACE2K_LANE_POLARITY_NORMAL;
+        self->polarity_changed |= (uint8_t)(1U << lane);
+    } else if (l->polarity_evidence <= -ACE2K_LANE_POLARITY_EVIDENCE_COUNTS) {
+        l->polarity = ACE2K_LANE_POLARITY_REVERSED;
+        self->polarity_changed |= (uint8_t)(1U << lane);
+    }
+}
+
 void ace2k_lane_tick(struct ace2k_lane *self, uint32_t now_ms, bool link_ok)
 {
     uint8_t resets = self->reset_pending;
@@ -333,7 +370,7 @@ void ace2k_lane_tick(struct ace2k_lane *self, uint32_t now_ms, bool link_ok)
         }
         /* the difference of two uint16 readings, taken as int16: ±32767 counts per tick */
         int16_t delta = (int16_t)(uint16_t)(raw - l->encoder_last_raw);
-        l->encoder_count += delta;
+        count_encoder(self, i, delta);
         l->encoder_last_raw = raw;
         if (self->primed) {
             split_tach(l, fg);
@@ -417,6 +454,41 @@ int ace2k_lane_reset(struct ace2k_lane *self, uint8_t lane)
     return 0;
 }
 
+uint8_t ace2k_lane_polarity(const struct ace2k_lane *self, uint8_t lane)
+{
+    return lane < ACE2K_LANE_COUNT ? self->lane[lane].polarity : ACE2K_LANE_POLARITY_UNKNOWN;
+}
+
+uint8_t ace2k_lane_polarity_take_changed(struct ace2k_lane *self)
+{
+    uint8_t bits = self->polarity_changed;
+    self->polarity_changed = 0;
+    return bits;
+}
+
+int ace2k_lane_polarity_forget(struct ace2k_lane *self, uint8_t lane)
+{
+    if (lane >= ACE2K_LANE_COUNT) {
+        return -ACE2K_EINVAL;
+    }
+    struct ace2k_lane_counters *l = &self->lane[lane];
+    if (l->move.active) {
+        return -ACE2K_EREFUSED;
+    }
+    l->polarity = ACE2K_LANE_POLARITY_UNKNOWN;
+    l->polarity_evidence = 0;
+    self->polarity_changed |= (uint8_t)(1U << lane);
+    return 0;
+}
+
+void ace2k_lane_polarity_assume(struct ace2k_lane *self, uint8_t lane, uint8_t polarity)
+{
+    if (lane < ACE2K_LANE_COUNT) {
+        self->lane[lane].polarity = polarity;
+        self->lane[lane].polarity_evidence = 0;
+    }
+}
+
 /* Lands now a reset still pending for the lane.  The count is zeroed and the base of the tach
  * moves, as the tick would do at its next pass.  Every base taken after this call belongs to the
  * reset: the base of a move in begin_move(), and of a feed mode in ace2k_feed_enter().  It runs
@@ -465,6 +537,7 @@ static void begin_move(struct ace2k_lane *self, uint8_t lane, uint32_t now_ms)
     ace2k_lane_land_reset(self, lane);
     m->fg_start = l->fg_raw;
     m->enc_start = l->encoder_count;
+    m->raw = 0;
     m->t_start_ms = now_ms;
     m->fg_seen = l->fg_raw;
     m->t_fg_seen_ms = now_ms;

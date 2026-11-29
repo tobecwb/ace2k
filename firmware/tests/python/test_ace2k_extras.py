@@ -791,7 +791,9 @@ RESPONSES = {
     "ace2k_uid_query": {"uid": SYNTHETIC_UID},
     "ace2k_health_query": HEALTHY,
     "ace2k_link_gap_query": {"max_ms": 980, "lost_ms": 3000},
+    "ace2k_feed_base_rejected_query": {"count": 0},
     "ace2k_lane_counters_reset": {"lane": 255, "accepted": 1},
+    "ace2k_lane_encoder_invert": {"lane": 0, "accepted": 1},
     "ace2k_rfid_lane_query": {"lane": 0, "state": 0, "uid": b""},
     "ace2k_dryer_log_query": {"index": 0, "a": 0, "b": 0, "c": 0, "d": 0, "e": 0, "f": 0},
     "ace2k_dryer_gain_query": {"gain": 0, "source": 0},
@@ -816,6 +818,8 @@ OTHER_MODULES = (
     "ace2k_airflow_",
     "ace2k_fan_",
     "ace2k_flap_",
+    "ace2k_lane_polarity",  # the encoder polarity: asked at connect, reported on change
+    "ace2k_lane_encoder_invert",
 )
 
 
@@ -835,9 +839,14 @@ def non_rfid_sent(mcu: FakeMcu) -> list[str]:
 
 
 def self_test_sent(mcu: FakeMcu) -> list[str]:
-    """non_rfid_sent without the query and the clear of the longest silence on the link, which go
-    out with every health read and clear (the test_health_*silence* tests check those)."""
-    return [name for name in non_rfid_sent(mcu) if not name.startswith("ace2k_link_gap_")]
+    """non_rfid_sent without the query and the clear of the longest silence on the link, and the
+    query of the ignored bases, which go out with every health read and clear (the
+    test_health_*silence* and test_*ignored_bases* tests check those)."""
+    return [
+        name
+        for name in non_rfid_sent(mcu)
+        if not name.startswith("ace2k_link_gap_") and name != "ace2k_feed_base_rejected_query"
+    ]
 
 
 # The dictionary of a firmware with every subsystem but health (test_a_firmware_without_*).
@@ -983,6 +992,7 @@ def test_every_gcode_name_is_letters_and_underscores_only() -> None:
         "ACEK_DRY_MODE",
         "ACEK_CALIBRATION_SAVE",
         "ACEK_COUNTERS_RESET",
+        "ACEK_ENCODER_TEST_INVERT",
         "ACEK_HEALTH",
     ]
     for name in names:
@@ -1221,9 +1231,9 @@ def test_build_config_sends_thresholds_and_queries() -> None:
         "ace2k_sensors_thresholds_reset lane=2",
         "ace2k_sensors_thresholds_reset lane=3",
         "ace2k_sensors_query rest_ticks=12000000",
-        "ace2k_env_query rest_ticks=120000000",
+        "ace2k_env_query rest_ticks=600000000",
         "ace2k_lane_counters_query rest_ticks=120000000",
-        "ace2k_mains_query rest_ticks=120000000",
+        "ace2k_mains_query rest_ticks=600000000",
     ]
     assert module.present == {"sensors", "env", "lane", "mains", "health"}
     assert {n for n in mcu.subscriptions if not n.startswith(OTHER_MODULES)} == {
@@ -1236,6 +1246,7 @@ def test_build_config_sends_thresholds_and_queries() -> None:
         "ace2k_mains_state",
         "ace2k_feed_state",
         "ace2k_feed_event",
+        "ace2k_reports_off",
     }
 
 
@@ -1360,6 +1371,39 @@ def test_the_thresholds_arrive_as_one_frame_for_the_four_lanes() -> None:
     ]
 
 
+# The held stop's values with their bounds, as an image with the stop on the plunger publishes them
+# (feed_cmds.c). The feed tests import them.
+HELD_CONSTANTS = {
+    "ACE2K_FEED_HELD_UM": 3000,
+    "ACE2K_FEED_HELD_UM_MIN": 1500,
+    "ACE2K_FEED_HELD_UM_MAX": 20000,
+    "ACE2K_FEED_HELD_MS": 550,
+    "ACE2K_FEED_HELD_MS_MIN": 50,
+    "ACE2K_FEED_HELD_MS_MAX": 2000,
+}
+
+
+def test_sensors_stay_fast_without_stop_when() -> None:
+    # without the stop on the plunger the host makes the taut stops from the reports
+    module, printer, mcu = make(RESPONSES)
+    mcu.config_callback()
+    init_cmds = [c for c, is_init in mcu.config_cmds if is_init]
+    assert "ace2k_sensors_query rest_ticks=12000000" in init_cmds
+    assert "ace2k_env_query rest_ticks=600000000" in init_cmds
+    assert "ace2k_mains_query rest_ticks=600000000" in init_cmds
+    assert "ace2k_lane_counters_query rest_ticks=120000000" in init_cmds
+
+
+def test_sensors_are_a_safety_net_with_stop_when() -> None:
+    # the events carry the changes: the reports are 1 s apart
+    module, printer, mcu = make(RESPONSES, constants=dict(DEFAULT_CONSTANTS, **HELD_CONSTANTS))
+    mcu.config_callback()
+    assert module.feed.has_stop_when
+    init_cmds = [c for c, is_init in mcu.config_cmds if is_init]
+    assert "ace2k_sensors_query rest_ticks=120000000" in init_cmds
+    assert "ace2k_env_query rest_ticks=600000000" in init_cmds
+
+
 def test_a_firmware_without_lane_and_mains_is_logged_and_left_out(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1387,7 +1431,7 @@ def test_a_firmware_without_lane_and_mains_is_logged_and_left_out(
         "ace2k_sensors_thresholds_reset lane=2",
         "ace2k_sensors_thresholds_reset lane=3",
         "ace2k_sensors_query rest_ticks=12000000",
-        "ace2k_env_query rest_ticks=120000000",
+        "ace2k_env_query rest_ticks=600000000",
     ]
     assert not any(c.startswith("ace2k_lane_counters_query") for c in init_cmds)
     assert set(mcu.subscriptions) == {
@@ -1465,19 +1509,89 @@ def test_sensors_state_decodes_switches_and_millivolts() -> None:
     assert st["sensors_age_ms"] == 3
 
 
-def test_sensors_reports_counts_each_state_report() -> None:
-    # a reader telling two reports apart (the U1 adapter's eject probe): one count per report
-    module, printer, mcu = make(RESPONSES)
-    mcu.config_callback()
-    assert module.get_status(0.0)["sensors_reports"] == 0
-    frame = {
-        "switches": 0,
+def _sensors_frame(switches: int = 0) -> dict:
+    return {
+        "switches": switches,
         "insert_mv": b"\x00" * 8,
         "empty_mv": b"\x00" * 8,
         "aux_mv": 0,
         "age_ms": 1,
         "#sent_time": 1.0,
     }
+
+
+def _event(mcu: FakeMcu, lane: int, kind: int, level: int) -> None:
+    mcu.subscriptions["ace2k_sensors_event"]({"lane": lane, "kind": kind, "level": level})
+
+
+def test_sensors_event_sets_each_field() -> None:
+    module, printer, mcu = make(RESPONSES)
+    mcu.config_callback()
+    for kind, field in ((0, "insert"), (1, "rest"), (2, "pushed")):
+        _event(mcu, 2, kind, 1)
+        assert module.get_status(0.0)["lanes"][2][field] is True
+        _event(mcu, 2, kind, 0)
+        assert module.get_status(0.0)["lanes"][2][field] is False
+    for kind, field in ((3, "pulled_any"), (4, "cutout")):
+        _event(mcu, 255, kind, 1)
+        assert module.get_status(0.0)[field] is True
+        _event(mcu, 255, kind, 0)
+        assert module.get_status(0.0)[field] is False
+
+
+def test_sensors_event_before_the_first_report_is_applied() -> None:
+    module, printer, mcu = make(RESPONSES)
+    mcu.config_callback()
+    _event(mcu, 1, 0, 1)
+    assert module.get_status(0.0)["lanes"][1]["insert"] is True
+
+
+def test_sensors_report_after_an_event_overwrites_it() -> None:
+    module, printer, mcu = make(RESPONSES)
+    mcu.config_callback()
+    _event(mcu, 2, 2, 1)
+    assert module.get_status(0.0)["lanes"][2]["pushed"] is True
+    mcu.subscriptions["ace2k_sensors_state"](_sensors_frame(0))
+    st = module.get_status(0.0)
+    assert st["lanes"][2]["pushed"] is False
+    assert st["sensors_reports"] == 1
+
+
+def test_sensors_event_of_unknown_kind_is_ignored() -> None:
+    module, printer, mcu = make(RESPONSES)
+    mcu.config_callback()
+    before = module.get_status(0.0)
+    _event(mcu, 1, 9, 1)
+    after = module.get_status(0.0)
+    assert after["lanes"] == before["lanes"]
+    assert (after["pulled_any"], after["cutout"]) == (before["pulled_any"], before["cutout"])
+
+
+def test_status_carries_feed_reports() -> None:
+    module, printer, mcu = make(RESPONSES)
+    mcu.config_callback()
+    assert module.get_status(0.0)["feed_reports"] == 0
+    module.feed.reports = 3
+    assert module.get_status(0.0)["feed_reports"] == 3
+
+
+def test_sensors_event_of_a_lane_beyond_the_lanes_is_ignored() -> None:
+    module, printer, mcu = make(RESPONSES)
+    mcu.config_callback()
+    before = module.get_status(0.0)
+    for kind in (0, 1, 2):
+        _event(mcu, 255, kind, 1)
+    after = module.get_status(0.0)
+    assert after["lanes"] == before["lanes"]
+    assert (after["pulled_any"], after["cutout"]) == (before["pulled_any"], before["cutout"])
+
+
+def test_sensors_reports_counts_each_state_report() -> None:
+    # a reader telling two reports apart (the U1 adapter's eject probe): one count per report
+    module, printer, mcu = make(RESPONSES)
+    mcu.config_callback()
+    assert module.get_status(0.0)["sensors_reports"] == 0
+    frame = _sensors_frame()
     mcu.subscriptions["ace2k_sensors_state"](dict(frame))
     assert module.get_status(0.0)["sensors_reports"] == 1
     mcu.subscriptions["ace2k_sensors_state"](dict(frame))
@@ -1568,6 +1682,125 @@ def test_lane_counters_and_mains_land_in_status() -> None:
     mcu.subscriptions["ace2k_mains_state"]({"hz10": 600, "present": 1, "rejects": 7})
     st = module.get_status(0.0)
     assert st["mains_hz"] == 60.0 and st["mains_note"] is None
+
+
+POLARITY_FRAME = {"states": b"\x02\x01\x00\x00"}
+
+
+def polarities(module: Ace2k) -> list[object]:
+    return [lane["encoder_polarity"] for lane in module.get_status(0.0)["lanes"]]
+
+
+def test_polarity_absent_firmware(caplog: pytest.LogCaptureFixture) -> None:
+    known = set(KNOWN_ALL_BUT_HEALTH)  # lane counters, no polarity message
+    module, printer, mcu = make(RESPONSES, known=known)
+    mcu.config_callback()
+    printer.handlers["klippy:connect"]()
+    assert "ace2k_lane_polarity" not in mcu.subscriptions
+    assert not any(n.startswith("ace2k_lane_polarity") for n in mcu.sent)
+    assert polarities(module) == [None] * 4
+    assert not [
+        r
+        for r in caplog.records
+        if r.levelname in ("WARNING", "ERROR") and "polarity" in r.getMessage()
+    ]
+
+
+def test_polarity_queried_at_connect() -> None:
+    module, printer, mcu = make(RESPONSES)
+    mcu.config_callback()
+    assert polarities(module) == [None] * 4
+    printer.handlers["klippy:connect"]()
+    assert mcu.sent.count("ace2k_lane_polarity_query") == 1
+    mcu.subscriptions["ace2k_lane_polarity"](dict(POLARITY_FRAME))
+    assert polarities(module) == ["reversed", "normal", "unknown", "unknown"]
+    gcmd = FakeGcmd()
+    printer.objects["gcode"].commands["ACEK_STATUS"](gcmd)
+    assert "polarity=normal" in gcmd.lines[0] and "polarity=reversed" in gcmd.lines[0]
+
+
+def test_status_shows_polarity_only_when_decided() -> None:
+    module, printer, mcu = make(RESPONSES)
+    mcu.config_callback()
+    printer.handlers["klippy:connect"]()
+    mcu.subscriptions["ace2k_lane_polarity"]({"states": b"\x00\x00\x00\x00"})
+    gcmd = FakeGcmd()
+    printer.objects["gcode"].commands["ACEK_STATUS"](gcmd)
+    assert "polarity=" not in gcmd.lines[0]
+    mcu.subscriptions["ace2k_lane_polarity"]({"states": b"\x01\x00\x00\x00"})
+    gcmd = FakeGcmd()
+    printer.objects["gcode"].commands["ACEK_STATUS"](gcmd)
+    assert gcmd.lines[0].count("polarity=") == 1 and "polarity=normal" in gcmd.lines[0]
+
+
+def test_polarity_logs_once(caplog: pytest.LogCaptureFixture) -> None:
+    module, printer, mcu = make(RESPONSES)
+    mcu.config_callback()
+    with caplog.at_level("INFO", logger="root"):
+        mcu.subscriptions["ace2k_lane_polarity"](dict(POLARITY_FRAME))
+        mcu.subscriptions["ace2k_lane_polarity"](dict(POLARITY_FRAME))
+    lines = [r.getMessage() for r in caplog.records if "encoder counts" in r.getMessage()]
+    assert lines == [
+        "ace2k: lane 1: encoder counts reversed; the unit corrects it",
+        "ace2k: lane 2: encoder counts with the motor",
+    ]
+    with caplog.at_level("INFO", logger="root"):
+        mcu.subscriptions["ace2k_lane_polarity"]({"states": b"\x00\x01\x00\x00"})
+    assert len([r for r in caplog.records if "encoder counts" in r.getMessage()]) == 2
+    assert polarities(module)[0] == "unknown"
+
+
+def test_polarity_normal_straight_to_reversed_logs_once(caplog: pytest.LogCaptureFixture) -> None:
+    module, printer, mcu = make(RESPONSES)
+    mcu.config_callback()
+    mcu.subscriptions["ace2k_lane_polarity"]({"states": b"\x01\x00\x00\x00"})
+    with caplog.at_level("INFO", logger="root"):
+        mcu.subscriptions["ace2k_lane_polarity"]({"states": b"\x02\x00\x00\x00"})
+        mcu.subscriptions["ace2k_lane_polarity"]({"states": b"\x02\x00\x00\x00"})
+    lines = [r.getMessage() for r in caplog.records if "encoder counts" in r.getMessage()]
+    assert lines == ["ace2k: lane 1: encoder counts reversed; the unit corrects it"]
+
+
+def test_polarity_without_lane_subsystem() -> None:
+    known = {"ace2k_sensors_query", "ace2k_sensors_thresholds_query", "ace2k_env_query"}
+    module, printer, mcu = make(RESPONSES, known=known)
+    mcu.config_callback()
+    printer.handlers["klippy:connect"]()
+    assert "ace2k_lane_polarity" not in mcu.subscriptions
+    assert not any(n.startswith("ace2k_lane_polarity") for n in mcu.sent)
+    assert polarities(module) == [None] * 4
+
+
+def test_encoder_test_invert_sends_and_reports() -> None:
+    module, printer, mcu = make(RESPONSES)
+    mcu.config_callback()
+    run = printer.objects["gcode"].commands["ACEK_ENCODER_TEST_INVERT"]
+    gcmd = FakeGcmd({"LANE": "2", "INVERT": "1"})
+    run(gcmd)
+    assert mcu.queries == [("ace2k_lane_encoder_invert", [1, 1])]
+    assert gcmd.lines == ["ace2k: encoder invert accepted (lane 2)"]
+    mcu.responses["ace2k_lane_encoder_invert"] = {"lane": 1, "accepted": 0}
+    gcmd = FakeGcmd({"LANE": "2", "INVERT": "0"})
+    with pytest.raises(FakeGcmd.error, match=r"^ace2k: encoder invert refused \(lane busy\)$"):
+        run(gcmd)
+    assert mcu.queries[-1] == ("ace2k_lane_encoder_invert", [1, 0])
+    assert gcmd.lines == []
+    with pytest.raises(FakeGcmd.error):
+        run(FakeGcmd({"LANE": "5", "INVERT": "1"}))
+    with pytest.raises(FakeGcmd.error):
+        run(FakeGcmd({"LANE": "1", "INVERT": "2"}))
+    assert len(mcu.queries) == 2  # nothing sent for a bad value
+
+
+def test_encoder_test_invert_absent() -> None:
+    known = set(KNOWN_ALL_BUT_HEALTH)
+    module, printer, mcu = make(RESPONSES, known=known)
+    mcu.config_callback()
+    gcmd = FakeGcmd({"LANE": "2", "INVERT": "1"})
+    with pytest.raises(FakeGcmd.error, match="lacks the encoder invert command"):
+        printer.objects["gcode"].commands["ACEK_ENCODER_TEST_INVERT"](gcmd)
+    assert gcmd.lines == []
+    assert mcu.queries == [] and mcu.commands == []
 
 
 def test_counters_reset_gcode() -> None:
@@ -2059,7 +2292,11 @@ def test_health_reads_the_longest_silence_of_the_host() -> None:
     assert (h["link_gap_ms"], h["link_lost_ms"]) == (None, None)  # before the first answer
     gcmd = FakeGcmd()
     printer.objects["gcode"].commands["ACEK_HEALTH"](gcmd)
-    assert non_rfid_sent(mcu) == ["ace2k_health_query", "ace2k_link_gap_query"]
+    assert non_rfid_sent(mcu) == [
+        "ace2k_health_query",
+        "ace2k_link_gap_query",
+        "ace2k_feed_base_rejected_query",
+    ]
     lines = gcmd.lines[0].split("\n")
     assert lines[3] == (
         "longest host silence since boot or last clear: 2140 ms (the link is lost at 3000 ms)"
@@ -2073,7 +2310,7 @@ def test_health_on_an_image_without_the_silence_says_n_a() -> None:
     mcu.config_callback()
     gcmd = FakeGcmd()
     printer.objects["gcode"].commands["ACEK_HEALTH"](gcmd)
-    assert non_rfid_sent(mcu) == ["ace2k_health_query"]
+    assert non_rfid_sent(mcu) == ["ace2k_health_query", "ace2k_feed_base_rejected_query"]
     lines = gcmd.lines[0].split("\n")
     assert lines[0] == "health: OK"
     assert lines[3] == "longest host silence: n/a (the unit's firmware does not measure it)"
@@ -2081,7 +2318,7 @@ def test_health_on_an_image_without_the_silence_says_n_a() -> None:
     assert (h["link_gap_ms"], h["link_lost_ms"]) == (None, None)
     gcmd = FakeGcmd({"CLEAR": "1"})
     printer.objects["gcode"].commands["ACEK_HEALTH"](gcmd)
-    assert mcu.sent[-2:] == ["ace2k_health_clear", "ace2k_health_query"]
+    assert mcu.sent[-3:-1] == ["ace2k_health_clear", "ace2k_health_query"]
 
 
 def test_health_clear_clears_the_longest_silence_too() -> None:
@@ -2092,11 +2329,12 @@ def test_health_clear_clears_the_longest_silence_too() -> None:
     health(FakeGcmd())
     gcmd = FakeGcmd({"CLEAR": "1"})
     health(gcmd)
-    assert mcu.sent[-4:] == [
+    assert mcu.sent[-5:] == [
         "ace2k_health_clear",
         "ace2k_link_gap_clear",
         "ace2k_health_query",
         "ace2k_link_gap_query",
+        "ace2k_feed_base_rejected_query",
     ]
     line = gcmd.lines[0].split("\n")[3]
     assert line.startswith("longest host silence since boot or last clear: 40 ms")
@@ -2145,6 +2383,66 @@ def test_a_silence_answer_of_another_format_refuses_the_connect() -> None:
         RESPONSES, formats={"ace2k_link_gap_state": "ace2k_link_gap_state max_ms=%u"}
     )
     with pytest.raises(Exception, match="ace2k_link_gap_state.*format mismatch"):
+        mcu.config_callback()
+
+
+# An image from before the unit ignored an invalid base (it shut down on one)
+NO_BASE_REJECTED = {
+    "ace2k_feed_base_rejected_query": "Unknown command: ace2k_feed_base_rejected_query",
+    "ace2k_feed_base_rejected_state": "Unknown command: ace2k_feed_base_rejected_state",
+}
+
+
+def test_health_reads_the_ignored_bases() -> None:
+    responses = dict(RESPONSES, ace2k_feed_base_rejected_query={"count": 3})
+    module, printer, mcu = make(responses)
+    mcu.config_callback()
+    assert module.get_status(0.0)["health"]["base_rejected"] is None  # before the first answer
+    gcmd = FakeGcmd()
+    printer.objects["gcode"].commands["ACEK_HEALTH"](gcmd)
+    assert non_rfid_sent(mcu)[-1] == "ace2k_feed_base_rejected_query"
+    lines = gcmd.lines[0].split("\n")
+    assert lines[4] == "invalid feed-forward rates ignored since boot: 3"
+    assert module.get_status(0.0)["health"]["base_rejected"] == 3
+
+
+def test_health_on_an_image_without_the_ignored_bases_has_no_line() -> None:
+    module, printer, mcu = make(RESPONSES, lookup_errors=NO_BASE_REJECTED)
+    mcu.config_callback()
+    gcmd = FakeGcmd()
+    printer.objects["gcode"].commands["ACEK_HEALTH"](gcmd)
+    assert "ace2k_feed_base_rejected_query" not in non_rfid_sent(mcu)
+    lines = gcmd.lines[0].split("\n")
+    assert len(lines) == 4 and lines[0] == "health: OK"
+    assert module.get_status(0.0)["health"]["base_rejected"] is None
+
+
+def test_an_unanswered_query_of_the_ignored_bases_keeps_the_health(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    responses = dict(
+        RESPONSES,
+        ace2k_feed_base_rejected_query=no_answer("ace2k_feed_base_rejected_state"),
+    )
+    module, printer, mcu = make(responses)
+    mcu.config_callback()
+    gcmd = FakeGcmd()
+    with caplog.at_level("WARNING", logger="root"):
+        printer.objects["gcode"].commands["ACEK_HEALTH"](gcmd)
+    lines = gcmd.lines[0].split("\n")
+    assert lines[0] == "health: OK"
+    assert lines[4] == "invalid feed-forward rates ignored: unknown (no answer from the unit)"
+    h = module.get_status(0.0)["health"]
+    assert (h["ok"], h["stale"], h["base_rejected"]) == (True, False, None)
+    assert any("ignored bases" in w for w in non_rfid_warnings(caplog))
+
+
+def test_an_ignored_bases_answer_of_another_format_refuses_the_connect() -> None:
+    module, printer, mcu = make(
+        RESPONSES,
+        formats={"ace2k_feed_base_rejected_state": "ace2k_feed_base_rejected_state n=%u"},
+    )
+    with pytest.raises(Exception, match="ace2k_feed_base_rejected_state.*format mismatch"):
         mcu.config_callback()
 
 
@@ -2660,7 +2958,7 @@ def test_health_clear_with_run_clears_after_the_new_pass_is_read() -> None:
         "ace2k_health_query",  # latched after the clear
     ]
     # the longest silence is cleared with the faults, after the new pass (test_*silence*)
-    assert mcu.sent[-4:-2] == ["ace2k_health_clear", "ace2k_link_gap_clear"]
+    assert mcu.sent[-5:-3] == ["ace2k_health_clear", "ace2k_link_gap_clear"]
     assert module.get_status(0.0)["health"]["latched"] == []
     gcmd = FakeGcmd()
     health(gcmd)
@@ -2955,3 +3253,102 @@ def test_an_older_image_has_no_motor_travel_and_a_watch_does_nothing() -> None:
     assert motor_queries(mcu) == []
     lane = module.get_status(0.0)["lanes"][0]
     assert (lane["motor_fwd_mm"], lane["motor_back_mm"]) == (None, None)
+
+
+# --- the unit was without its host: every periodic report is asked again ----------------------
+
+
+def report_inits(mcu: FakeMcu) -> list[tuple[str, int]]:
+    """The periodic-report queries sent as init commands at connect: (command name, rest_ticks)."""
+    found = []
+    for cmd, is_init in mcu.config_cmds:
+        match = re.fullmatch(r"(\w+_query) rest_ticks=(\d+)", cmd)
+        if is_init and match:
+            found.append((match[1], int(match[2])))
+    return found
+
+
+def report_resends(mcu: FakeMcu) -> list[tuple[str, int]]:
+    return [(fmt.split()[0], data[0]) for fmt, data in mcu.commands if "rest_ticks" in fmt]
+
+
+def test_reports_off_asks_every_report_again(caplog: pytest.LogCaptureFixture) -> None:
+    module, printer, mcu = make(RESPONSES)
+    mcu.config_callback()
+    asked = report_inits(mcu)
+    assert {name for name, _ in asked} >= {
+        "ace2k_sensors_query",
+        "ace2k_env_query",
+        "ace2k_lane_counters_query",
+        "ace2k_mains_query",
+        "ace2k_feed_query",
+        "ace2k_rfid_query",
+        "ace2k_dryer_query",
+        "ace2k_airflow_query",
+        "ace2k_dryer_auto_query",
+    }
+    assert "ace2k_reports_off" in mcu.subscriptions
+    mcu.commands.clear()
+    with caplog.at_level("WARNING"):
+        mcu.subscriptions["ace2k_reports_off"]({})
+    assert sorted(report_resends(mcu)) == sorted(asked)  # each once, at its period
+    lines = [r.getMessage() for r in caplog.records if "without its host" in r.getMessage()]
+    assert lines == ["ace2k: the unit was without its host; its reports are asked again"]
+
+
+def test_reports_off_without_the_frame_subscribes_nothing() -> None:
+    module, printer, mcu = make(RESPONSES, lookup_errors={"ace2k_reports_off": "Unknown command"})
+    mcu.config_callback()
+    assert "ace2k_reports_off" not in mcu.subscriptions
+    assert report_inits(mcu)  # the init queries are as before
+
+
+def test_reports_off_with_another_format_is_a_config_error() -> None:
+    module, printer, mcu = make(
+        RESPONSES, formats={"ace2k_reports_off": "ace2k_reports_off lane=%c"}
+    )
+    with pytest.raises(Exception, match="ace2k_reports_off.*format mismatch"):
+        mcu.config_callback()
+
+
+def test_reports_off_before_ready_is_harmless() -> None:
+    module, printer, mcu = make(RESPONSES)
+    mcu.config_callback()  # configured, the host not ready yet
+    mcu.subscriptions["ace2k_reports_off"]({})
+    assert sorted(report_resends(mcu)) == sorted(report_inits(mcu))
+    module, printer, mcu = make(
+        RESPONSES,
+        known={"ace2k_sensors_query", "ace2k_sensors_thresholds_query", "ace2k_reports_off"},
+    )
+    mcu.config_callback()  # an image that has few of the modules
+    mcu.subscriptions["ace2k_reports_off"]({})
+    assert [n for n, _ in report_resends(mcu)] == ["ace2k_sensors_query"]
+
+
+def test_reports_off_asks_the_motor_only_while_watched() -> None:
+    module, printer, mcu = make(RESPONSES)
+    mcu.config_callback()
+    mcu.commands.clear()
+    mcu.subscriptions["ace2k_reports_off"]({})
+    assert motor_queries(mcu) == []
+    module.feed.motor_watch(True)
+    mcu.commands.clear()
+    mcu.subscriptions["ace2k_reports_off"]({})
+    assert motor_queries(mcu) == [[120000000]]
+    module.feed.motor_watch(False)
+    mcu.commands.clear()
+    mcu.subscriptions["ace2k_reports_off"]({})
+    assert motor_queries(mcu) == []
+
+
+def test_reports_off_asks_the_counters_at_the_period_last_set() -> None:
+    module, printer, mcu = make(RESPONSES)
+    mcu.config_callback()
+    module.set_counters_period(0.1)
+    mcu.commands.clear()
+    mcu.subscriptions["ace2k_reports_off"]({})
+    assert ("ace2k_lane_counters_query", 12000000) in report_resends(mcu)
+    module.set_counters_period(1.0)
+    mcu.commands.clear()
+    mcu.subscriptions["ace2k_reports_off"]({})
+    assert ("ace2k_lane_counters_query", 120000000) in report_resends(mcu)

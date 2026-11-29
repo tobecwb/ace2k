@@ -113,7 +113,7 @@ def test_build_config_queries_subscribes_and_sends_the_search_length() -> None:
     module, printer, mcu = make_rfid(options={"rfid_search_mm": 700})
     init = [c for c, is_init in mcu.config_cmds if is_init]
     cfg = [c for c, is_init in mcu.config_cmds if not is_init]
-    assert any(c.startswith("ace2k_rfid_query rest_ticks=") for c in init)
+    assert "ace2k_rfid_query rest_ticks=600000000" in init
     # an init command: nothing in Klipper's config checksum
     assert "ace2k_rfid_search_set search_um=700000" in init
     assert not any(c.startswith("ace2k_rfid_search_set") for c in cfg)
@@ -2114,3 +2114,18 @@ def test_a_bool_is_not_a_mask_or_a_lane() -> None:
         rfid_of(module).set_in_use(True)
     with pytest.raises(ValueError, match="lane"):
         rfid_of(module).set_by_hand(False)
+
+
+def test_resend_reports_asks_the_state_report_at_its_period() -> None:
+    module, printer, mcu = make_rfid()
+    mcu.commands.clear()
+    rfid_of(module).resend_reports()
+    assert mcu.commands == [("ace2k_rfid_query rest_ticks=%u", [600000000])]
+
+
+def test_resend_reports_does_nothing_without_the_reader_binding() -> None:
+    module, printer, mcu = make_rfid(
+        known={"ace2k_sensors_query", "ace2k_sensors_thresholds_query"}
+    )
+    rfid_of(module).resend_reports()
+    assert mcu.commands == []

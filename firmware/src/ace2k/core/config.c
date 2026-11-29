@@ -167,7 +167,8 @@ static uint8_t decode_gain(const uint8_t *in)
         return 0U; /* an older image's page: no rate is stored */
     }
     const uint8_t rate = p[GAIN_RATE];
-    if (rate < ACE2K_DRYER_GAIN_FLOOR_MC_S_PER_PCT || rate > ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT) {
+    if (!ace2k_within_u32(rate, ACE2K_DRYER_GAIN_FLOOR_MC_S_PER_PCT,
+                          ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT)) {
         return 0U;
     }
     return rate;

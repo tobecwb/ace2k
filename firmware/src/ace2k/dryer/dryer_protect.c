@@ -153,16 +153,12 @@ static uint8_t check_response(struct ace2k_dryer *self, const struct ace2k_dryer
                               ACE2K_DRYER_RISE_SLOTS);
     int32_t duty = driving_duty_sum(p, newest);
     int32_t rise = p->win_ntc_mc[newest] - p->win_ntc_mc[first];
-    if (ace2k_dryer_gain_rate(self) == 0U) {
-        if (ace2k_time_since(now_ms, p->heating_since_ms) < ACE2K_DRYER_GAIN_LEARN_MS) {
-            ace2k_dryer_gain_learn(self, rise, duty);
-            return ACE2K_DRYER_FAULT_NONE;
-        }
-        ace2k_dryer_gain_finish(self);
+    int32_t rate = (int32_t)ace2k_dryer_gain_window(self, rise, duty,
+                                                    ace2k_time_since(now_ms, p->heating_since_ms));
+    if (rate == 0) {
+        return ACE2K_DRYER_FAULT_NONE; /* still learning */
     }
-    int32_t rate = (int32_t)ace2k_dryer_gain_rate(self);
-    int32_t limit =
-        ((rate * duty * ACE2K_DRYER_RISE_MARGIN_PCT) / PROTECT_PCT) + ACE2K_DRYER_RISE_FLOOR_MC;
+    int32_t limit = (rate * duty) + ACE2K_DRYER_RISE_FLOOR_MC;
     if (rise > limit) {
         return ACE2K_DRYER_FAULT_RESPONSE;
     }

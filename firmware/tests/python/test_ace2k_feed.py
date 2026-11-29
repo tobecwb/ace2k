@@ -16,6 +16,7 @@ import ace2k_feed_proto as proto
 import pytest
 from test_ace2k_extras import (
     DEFAULT_CONSTANTS,
+    HELD_CONSTANTS,
     RESPONSES,
     FakeCommandError,
     FakeCompletion,
@@ -540,7 +541,7 @@ def test_start_move_free_tip_sends_the_sixth_argument() -> None:
     assert mcu.queries[-1][1][5] == 0
     feed.start_move(0, "rollback", 10.0, 40.0, free_tip=True)  # read by the unit since 14
     assert mcu.queries[-1][1][5] == 1
-    assert feed.API_VERSION == 29
+    assert feed.API_VERSION == 30
 
 
 def test_a_refusal_is_a_gcode_error_naming_the_reason() -> None:
@@ -1592,7 +1593,7 @@ def test_feed_snag_keys_and_units_are_the_documented_ones() -> None:
         "snag_rest_ms": 500,
         "snag_free_mm": 50.0,
     }
-    assert ace2k_feed.API_VERSION == 29
+    assert ace2k_feed.API_VERSION == 30
 
 
 def test_a_snag_lag_at_or_above_the_tolerance_is_a_config_error() -> None:
@@ -2520,13 +2521,13 @@ def test_an_image_without_the_tail_refuses_only_the_follow_with_the_flash_line()
 
 
 def test_api_version() -> None:
-    assert ace2k_feed.API_VERSION == 29
+    assert ace2k_feed.API_VERSION == 30
 
 
 def test_the_feed_object_carries_the_api_version() -> None:
     # a caller holds printer.lookup_object("ace2k").feed, not the module
     module, printer, mcu = make_feed(dict(RESPONSES))
-    assert feed_of(module).API_VERSION == ace2k_feed.API_VERSION == 29
+    assert feed_of(module).API_VERSION == ace2k_feed.API_VERSION == 30
 
 
 def test_start_move_returns_a_move_completed_by_its_final_event() -> None:
@@ -3374,15 +3375,6 @@ def test_feed_forward_on_and_off_together_is_refused() -> None:
 
 # --- the stop armed on the plunger (held, at_rest; API_VERSION 20) ----------------------------
 
-# The held stop's values with their bounds, as an image since v0.13.0 publishes them (feed_cmds.c).
-HELD_CONSTANTS = {
-    "ACE2K_FEED_HELD_UM": 3000,
-    "ACE2K_FEED_HELD_UM_MIN": 1500,
-    "ACE2K_FEED_HELD_UM_MAX": 20000,
-    "ACE2K_FEED_HELD_MS": 550,
-    "ACE2K_FEED_HELD_MS_MIN": 50,
-    "ACE2K_FEED_HELD_MS_MAX": 2000,
-}
 WITH_HELD = dict(DEFAULT_CONSTANTS, **HELD_CONSTANTS)
 STOP_WHEN = "ace2k_feed_stop_when"
 NO_STOP = "ace2k: this image cannot stop on the plunger"
@@ -4185,3 +4177,24 @@ def test_the_feed_task_sends_its_events_before_its_state_report() -> None:
     report = body.index("ace2k_report_try(&ace2k_feed_report_due, report)")
     assert events < report
     assert "ace2k_feed_has_events(" in body[events:report]  # nothing left behind the report
+
+
+def test_resend_reports_asks_the_state_and_ff_reports_at_their_period_now() -> None:
+    feed, printer, mcu, _ = make_ff_feed()
+    mcu.commands.clear()
+    feed.resend_reports()
+    assert mcu.commands == [
+        ("ace2k_feed_query rest_ticks=%u", [120000000]),
+        ("ace2k_feed_ff_query rest_ticks=%u", [120000000]),
+    ]
+    feed.set_counts_period(0.1)
+    mcu.commands.clear()
+    feed.resend_reports()
+    assert mcu.commands[1] == ("ace2k_feed_ff_query rest_ticks=%u", [12000000])
+
+
+def test_resend_reports_leaves_the_ff_out_on_an_image_without_it() -> None:
+    feed, printer, mcu, _ = make_follow()
+    mcu.commands.clear()
+    feed.resend_reports()
+    assert mcu.commands == [("ace2k_feed_query rest_ticks=%u", [120000000])]

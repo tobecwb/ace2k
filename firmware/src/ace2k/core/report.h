@@ -1,12 +1,15 @@
 /* What: the period of the periodic report of a binding, and its next deadline. It is one
- * scheduler for the report bindings: sensors at 10 Hz; airflow, env, feed-forward, lane, rfid,
- * mains, feed, dryer and the dryer's modes at 1 Hz; the lane's motor report at 1 Hz while the
- * host asks for it.
+ * scheduler for the report bindings, at the periods the host asks for (docs/protocol.md,
+ * "Reports"): sensors every 1 s, or every 0.1 s on an image without the stop on the plunger; the
+ * lane counters every 1 s; env, mains, airflow, dryer, the dryer's modes and rfid every 5 s;
+ * feed and feed-forward at the period of the feed; the lane's motor report while the host asks
+ * for it.
  * Health also uses it, for the deadline of its periodic re-evaluation every
  * ACE2K_HEALTH_PERIOD_MS (1 s), on phase 0. That pass sends no report.
  * How: the query handler calls ace2k_report_set() with the period the host asked for, and the
- * module's phase. A period of 0 stops the reports. The tick calls ace2k_report_due(), and
- * wakes its task on true.
+ * module's phase. A period of 0 stops the reports. A link loss stops them too: link_quiet.h sets
+ * the period to 0 and clears the due flag, under the same mask. The tick calls
+ * ace2k_report_due(), and wakes its task on true.
  * Stalls: a due report moves the deadline whole periods ahead, until it is in the future. So
  * after a stall longer than one period, the missed reports are skipped, never replayed one per
  * tick, and the deadlines keep their grid. The board's ADC scan applies the same rule to its
@@ -48,6 +51,10 @@ struct ace2k_report {
  * tick count, which is at most about 36 s at 120 MHz. So only a caller that passes a wrong value
  * meets the cap. */
 #define ACE2K_REPORT_REST_MAX_MS ((uint32_t)INT32_MAX / 2U)
+/* The shortest period: one grid cell. The host asks for 100 ms at the fastest. A period of a few
+ * milliseconds, from a faulty host, would put a report on every tick and fill the half-duplex
+ * link. So a shorter period is raised to this one. 0 still stops the reports. */
+#define ACE2K_REPORT_REST_MIN_MS ACE2K_REPORT_GRID_MS
 
 /* The period of a query, rest_ticks of the timer, in milliseconds to the nearest one. Half rounds
  * up. The host snaps its periods to the 100 ms grid that the phases need. A tick count just under
@@ -66,10 +73,10 @@ static inline uint32_t ace2k_report_rest_ms(uint32_t rest_ticks, uint32_t ticks_
     return (rest_ticks / ticks_per_ms) + ((rem >= ticks_per_ms - rem) ? 1U : 0U);
 }
 
-/* Sets the period rest_ms, capped at ACE2K_REPORT_REST_MAX_MS. The first report comes one period
- * plus phase_ms after the start of the 100 ms grid cell that now_ms lies in. A period of at least
- * a grid cell keeps that in the future. A shorter one may land it in the past; the first due call
- * then advances it whole periods ahead. The anchor wraps with the 32-bit millisecond clock, whose
+/* Sets the period rest_ms, raised to ACE2K_REPORT_REST_MIN_MS and capped at
+ * ACE2K_REPORT_REST_MAX_MS; 0 stops the reports. The first report comes one period plus phase_ms
+ * after the start of the 100 ms grid cell that now_ms lies in. The floor of one grid cell keeps
+ * that in the future. The anchor wraps with the 32-bit millisecond clock, whose
  * range is not a multiple of 100. So a query from before the 49-day wrap and one from after it sit
  * on grids 4 ms apart, until the next query. The caller masks interrupts. */
 static inline void ace2k_report_set(struct ace2k_report *r, uint32_t rest_ms, uint32_t now_ms,
@@ -77,6 +84,8 @@ static inline void ace2k_report_set(struct ace2k_report *r, uint32_t rest_ms, ui
 {
     if (rest_ms > ACE2K_REPORT_REST_MAX_MS) {
         rest_ms = ACE2K_REPORT_REST_MAX_MS;
+    } else if (rest_ms != 0U && rest_ms < ACE2K_REPORT_REST_MIN_MS) {
+        rest_ms = ACE2K_REPORT_REST_MIN_MS;
     }
     r->rest_ms = rest_ms;
     r->next_ms = (now_ms - (now_ms % ACE2K_REPORT_GRID_MS)) + rest_ms + phase_ms;

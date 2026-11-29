@@ -9,8 +9,9 @@ G-codes:
 - ``ACEK_DRY_MODE MODE=manual|humidity|print`` chooses the mode. The unit keeps it across a power
   loss. ``humidity`` needs ``unattended_drying: True``.
 
-At connect the host only asks for the 1 Hz report. On the first report, and then on a report at
-most every 5 s, it brings the unit in line with the config, in this order:
+At connect the host only asks for the periodic report. On every report (every REPORT_S;
+PROFILE_POLL_S keeps it from going twice), it brings the unit in line with the config, in this
+order:
 
 1. the limits, when the unit's differ from ``dry_humidity_limit`` and ``dry_max_failures``;
 2. the timings, once per connect (0 is the unit's default, so a removed bench option is undone);
@@ -60,6 +61,7 @@ try:
     )
     from .ace2k_dryer_print import PrintWatch
     from .ace2k_link import (
+        SLOW_REPORT_S,
         NoAnswerError,
         ask,
         probe_format,
@@ -78,6 +80,7 @@ except ImportError:  # the host tests import by bare name, with klippy/extras on
     )
     from ace2k_dryer_print import PrintWatch  # type: ignore[import-not-found, no-redef]
     from ace2k_link import (  # type: ignore[import-not-found, no-redef]
+        SLOW_REPORT_S,
         NoAnswerError,
         ask,
         probe_format,
@@ -90,6 +93,7 @@ if TYPE_CHECKING:
     from .ace2k_dryer import Ace2kDryer
     from .ace2k_klipper_types import (
         MCU,
+        Command,
         Config,
         GCodeCommand,
         LaneStatus,
@@ -126,8 +130,10 @@ STOPPED = 0x1  # the humidity mode stopped after its failed cycles
 PROFILES = (("PLA", 45), ("PETG", 60), ("ABS", 65), ("TPU", 60))  # the page's presets
 PROFILE_MINUTES = 360
 DEFAULT_PROFILE = (45, PROFILE_MINUTES)  # PLA: an unknown material, or no strand
-PROFILE_POLL_S = 5.0
-REPORT_S = 1.0
+REPORT_S = SLOW_REPORT_S  # the modes' report: no move waits on it
+# Half a second under the report: the answer shows in the next report, and with jitter a poll of
+# exactly one period could skip every other report (about 10 s).
+PROFILE_POLL_S = REPORT_S - 0.5
 LIMIT_DEFAULT = 40
 FAILURES_DEFAULT = 4
 
@@ -235,6 +241,7 @@ class Ace2kDryerMode:
             *(config.getint(k, 0, minval=0, maxval=TIMING_MAX_S) for k in BENCH_TIMING)
         )
         self.present = False
+        self.report_cmd: Command | None = None  # the modes' report query, built at connect
         # The last report of the unit, None until the first one after a connect.
         self.state: Params | None = None
         self.source: Callable[[int], str | None] | None = None  # set_material_source
@@ -254,6 +261,7 @@ class Ace2kDryerMode:
 
     def _build_config(self) -> None:
         self.present = False
+        self.report_cmd = None
         self.state = None
         self.requests = {}
         self.next_refresh = 0.0
@@ -289,10 +297,16 @@ class Ace2kDryerMode:
         # The only init command: the limits and the timings go out with ask on the first report,
         # so their answers are read and checked.
         ticks = self.mcu.seconds_to_clock(REPORT_S)
-        self.mcu.add_config_cmd(f"ace2k_dryer_auto_query rest_ticks={ticks}", is_init=True)
+        self.mcu.add_config_cmd(AUTO_QUERY.replace("%u", str(ticks)), is_init=True)
+        self.report_cmd = self.mcu.lookup_command(AUTO_QUERY)
         subscribe_response(self.mcu, self._handle_state, AUTO_STATE)
 
     # --- the report (the serial thread) --------------------------------------------------
+
+    def resend_reports(self) -> None:
+        """Ask again for the modes' report, at its period. An image without the modes: nothing."""
+        if self.report_cmd is not None:
+            self.report_cmd.send([self.mcu.seconds_to_clock(REPORT_S)])
 
     def _handle_state(self, params: Params) -> None:
         self.state = params
@@ -302,7 +316,7 @@ class Ace2kDryerMode:
         """On the reactor: bring the unit in line with the config, at most every PROFILE_POLL_S.
 
         The wait also keeps a request that the next report has not shown yet from going twice."""
-        self.print_watch.poll(eventtime)  # the print mode, on every report (1 Hz)
+        self.print_watch.poll(eventtime)  # the print mode, on every report (REPORT_S)
         if eventtime < self.next_refresh:
             return
         self.next_refresh = eventtime + PROFILE_POLL_S

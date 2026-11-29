@@ -11,10 +11,14 @@
 // - The motor report of the four lanes: the tach split by the direction last driven.  It is off
 //   until the host asks for it, and the host asks only while it needs it.
 // - The reset and scale commands.
+// - The report of the four encoder polarities: pushed from the task whenever one changes, and on
+//   query.
+// - The bench command that inverts one encoder in hardware, refused while the lane is busy.
 // Every core call from command context runs with interrupts masked, because the tick ends moves in
 // the timer interrupt.
 #include "lane/lane_cmds.h"
-#include "lane/lane_args.h" // ACE2K_ARG_LANE, ACE2K_ARG_LANE_OR_ALL
+#include "ace2k_board/args.h" // ACE2K_ARG_FLAG
+#include "lane/lane_args.h"   // ACE2K_ARG_LANE, ACE2K_ARG_LANE_OR_ALL
 #include "ace2k_board/encoder.h"
 #include "ace2k_board/fg.h"
 #include "ace2k_board/serial.h" // ace2k_link_ok
@@ -41,6 +45,8 @@ static volatile bool ace2k_lane_report_due;
 static struct ace2k_report ace2k_lane_motor_report;
 static volatile bool ace2k_lane_motor_report_due;
 static bool ace2k_lane_ready;
+// A polarity change taken from the core that has not been sent yet, because the frame did not fit.
+static volatile bool ace2k_lane_polarity_due;
 // The link_ok of the last lane tick.  The lane tick writes it, and the feed tick of the same
 // interrupt reads it, because its slot comes after this one.  So both cores act on one sample per
 // tick.
@@ -148,8 +154,10 @@ static void tick(void *ctx, uint32_t now_ms)
     if (ace2k_report_due(&ace2k_lane_motor_report, now_ms)) {
         ace2k_lane_motor_report_due = true;
     }
-    // a report that the last pass held, because its frame did not fit, leaves now
-    if (ace2k_lane_report_due || ace2k_lane_motor_report_due) {
+    // a report that the last pass held, because its frame did not fit, leaves now; so does a
+    // polarity change, or a polarity frame that the last pass held
+    if (ace2k_lane_report_due || ace2k_lane_motor_report_due ||
+        ace2k_lane_instance.polarity_changed != 0 || ace2k_lane_polarity_due) {
         sched_wake_task(&ace2k_lane_wake);
     }
 }
@@ -188,6 +196,20 @@ static bool report_motor(void)
                        (uint8_t)sizeof back_um, back_um);
 }
 
+// Returns true when the frame was queued.  It returns false when it did not fit, and then the
+// caller holds it for the next pass.
+static bool report_polarity(void)
+{
+    // The four polarities, lane 0 first: 0 unknown, 1 normal, 2 reversed.
+    uint8_t states[ACE2K_LANE_COUNT];
+    irqstatus_t flag = irq_save();
+    for (uint8_t lane = 0; lane < ACE2K_LANE_COUNT; lane++) {
+        states[lane] = ace2k_lane_polarity(&ace2k_lane_instance, lane);
+    }
+    irq_restore(flag);
+    return ACE2K_SENDF("ace2k_lane_polarity states=%*s", (uint8_t)sizeof states, states);
+}
+
 // Klipper calls every DECL_TASK target by name from generated code, so it is not static.  The
 // report is tried, never dropped (tx.h, report.h).  A report that does not fit is held by its flag
 // for the next tick.
@@ -195,6 +217,17 @@ void ace2k_lane_binding_task(void)
 {
     if (!sched_check_wake(&ace2k_lane_wake)) {
         return;
+    }
+    // The tick or a forget sets the changed mask and wakes the task.  The task takes it under the
+    // mask, and holds it in its own flag until the frame fits.  The tick keeps waking the task
+    // while that flag is set.
+    irqstatus_t flag = irq_save();
+    if (ace2k_lane_polarity_take_changed(&ace2k_lane_instance) != 0) {
+        ace2k_lane_polarity_due = true;
+    }
+    irq_restore(flag);
+    if (ace2k_lane_polarity_due) {
+        (void)ace2k_report_try(&ace2k_lane_polarity_due, report_polarity);
     }
     if (ace2k_lane_report_due) {
         (void)ace2k_report_try(&ace2k_lane_report_due, report_counters);
@@ -351,3 +384,39 @@ void ace2k_lane_cmd_scale_set(uint32_t *args)
     }
 }
 DECL_COMMAND(ace2k_lane_cmd_scale_set, "ace2k_lane_scale_set lane=%c um_per_count_x10=%u");
+
+// The four encoder polarities at once.  The host asks at connect, so it shows the decided state
+// after a host-only `RESTART`.  The task sends the frame, held like any report until it fits.
+// cppcheck-suppress constParameterPointer
+void ace2k_lane_cmd_polarity_query(uint32_t *args)
+{
+    (void)args;
+    ensure_ready();
+    ace2k_lane_polarity_due = true;
+    sched_wake_task(&ace2k_lane_wake);
+}
+DECL_COMMAND(ace2k_lane_cmd_polarity_query, "ace2k_lane_polarity_query");
+
+// The bench test: inverts one encoder in hardware, so the unit's polarity detection can be seen
+// to learn the opposite.  It is refused while the lane moves or the feed veto objects, as a
+// counters reset is.  The inversion lives in RAM, and a reset of the unit restores it.  The forget
+// sets the changed bit, so the task pushes the new states.
+// cppcheck-suppress constParameterPointer
+void ace2k_lane_cmd_encoder_invert(uint32_t *args)
+{
+    ensure_ready();
+    uint8_t lane = ACE2K_ARG_LANE(args[0], "ace2k_lane_encoder_invert: lane out of range");
+    bool invert = ACE2K_ARG_FLAG(args[1], "ace2k_lane_encoder_invert: invert out of range");
+    irqstatus_t flag = irq_save();
+    int rc = reset_vetoed(lane) ? -ACE2K_EREFUSED
+                                : ace2k_lane_polarity_forget(&ace2k_lane_instance, lane);
+    if (rc == 0) {
+        // Flipping the polarity on an idle lane may register one count: with no move running that
+        // is a +-1 offset in the count, and it adds no evidence.
+        ace2k_encoder_invert(lane, invert);
+        sched_wake_task(&ace2k_lane_wake);
+    }
+    irq_restore(flag);
+    sendf("ace2k_lane_encoder_invert_response lane=%c accepted=%c", lane, rc == 0 ? 1 : 0);
+}
+DECL_COMMAND(ace2k_lane_cmd_encoder_invert, "ace2k_lane_encoder_invert lane=%c invert=%c");

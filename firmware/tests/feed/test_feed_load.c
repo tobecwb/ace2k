@@ -440,6 +440,84 @@ TEST(a_search_the_lane_refuses_after_a_resumed_pull_ends_loaded_with_no_search_r
     one_event(&w, ACE2K_FEED_LOADED);
 }
 
+/* The ticks of one traced load. */
+enum { ACE2K_LOAD_TICKS = 972 };
+
+/* What one tick of a load shows from outside: the lane's count and the strand's travel the
+ * host's encoder figure comes from, and the polarity. */
+struct ace2k_load_trace {
+    int32_t count[ACE2K_LOAD_TICKS];
+    int32_t um[ACE2K_LOAD_TICKS];
+    uint8_t polarity[ACE2K_LOAD_TICKS];
+    uint8_t errored;    /* the feed ever in ERROR */
+    int32_t decided_at; /* the tick the polarity left unknown, -1 if it did not */
+    struct ace2k_feed_event ev;
+    uint8_t events; /* events left in all, the final one included */
+};
+
+/* A whole load, started as the host's load command (mode 4), to the parking point (no search set),
+ * the strand's counts stepping `count_step` every fourth tick. */
+static void run_load_traced(struct world *w, int count_step, struct ace2k_load_trace *t)
+{
+    *t = (struct ace2k_load_trace){ .decided_at = -1 };
+    load_pulling(w, 10);
+    for (int i = 0; i < ACE2K_LOAD_TICKS; i++) {
+        step(w, 4, ((i + 1) % 4 == 0) ? count_step : 0);
+        t->count[i] = ace2k_lane_encoder_count(&w->lane, 0);
+        t->um[i] = ace2k_lane_encoder_um(&w->lane, 0);
+        t->polarity[i] = ace2k_lane_polarity(&w->lane, 0);
+        if (t->decided_at < 0 && t->polarity[i] != ACE2K_LANE_POLARITY_UNKNOWN) {
+            t->decided_at = i;
+        }
+        if (ace2k_feed_mode(&w->feed, 0) == ACE2K_FEED_ERROR) {
+            t->errored = 1;
+        }
+    }
+    struct ace2k_feed_event e;
+    while (pop(w, &e)) {
+        t->ev = e; /* the last one is the final one */
+        t->events++;
+    }
+}
+
+/* The report in issue #22, lane 4: a load on a unit whose encoder counts backwards ended
+ * blocked.  Here the lane starts unknown with the encoder at -1 a count of travel: it ends
+ * loaded as the normal twin does, with the same odometers, and the lane learns it is reversed.
+ * At the tick it decides, the lane's count and the strand's travel go on as the twin's — no
+ * step — and no error or notice comes before the final event. */
+TEST(reversed_unit_load_completes)
+{
+    struct world twin;
+    world_init(&twin);
+    struct ace2k_load_trace nt;
+    run_load_traced(&twin, 1, &nt);
+    ASSERT_EQ(nt.ev.kind, ACE2K_FEED_LOADED);
+
+    struct world w;
+    world_init(&w);
+    ace2k_lane_polarity_assume(&w.lane, 0, ACE2K_LANE_POLARITY_UNKNOWN);
+    struct ace2k_load_trace rt;
+    run_load_traced(&w, -1, &rt);
+
+    ASSERT_EQ(rt.ev.kind, nt.ev.kind);
+    ASSERT_EQ(rt.ev.mode, ACE2K_FEED_LOADING);
+    ASSERT_EQ(rt.events, 1);
+    ASSERT_EQ(nt.events, 1);
+    ASSERT_TRUE(!rt.errored);
+    ASSERT_TRUE(rt.ev.filament_um > 0);
+    ASSERT_EQ(rt.ev.filament_um, nt.ev.filament_um);
+    ASSERT_EQ(rt.ev.motor_um, nt.ev.motor_um);
+    ASSERT_EQ(ace2k_lane_polarity(&w.lane, 0), ACE2K_LANE_POLARITY_REVERSED);
+    ASSERT_TRUE(rt.decided_at > 0);
+    ASSERT_EQ(nt.decided_at, 0); /* the twin never was unknown */
+    ASSERT_TRUE(!w.run[0]);
+    /* every tick's change, the decision's included, is the twin's change on that tick */
+    for (int i = 1; i < ACE2K_LOAD_TICKS; i++) {
+        ASSERT_EQ(rt.count[i] - rt.count[i - 1], nt.count[i] - nt.count[i - 1]);
+        ASSERT_EQ(rt.um[i] - rt.um[i - 1], nt.um[i] - nt.um[i - 1]);
+    }
+}
+
 // NOLINTNEXTLINE(readability-identifier-naming)
 int main(int argc, char **argv)
 {

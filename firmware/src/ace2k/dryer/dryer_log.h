@@ -32,8 +32,9 @@ struct ace2k_dryer_log {
 #define ACE2K_DRYER_LOG_TEMP_UNKNOWN_DC INT16_MIN /* a reading that was invalid or absent */
 
 /* The band a stored heater rate (m°C/s per %) must lie in to be read back; a rate outside it reads
- * as none. The floor is the rise rule's own bound (dryer.h asserts they are equal). */
+ * as none. The floor is the rise rule's lowest ceiling: from tools/thermal_fit.py, which carries
+ * the fit's 1.5x; re-tune on the bench. */
 #define ACE2K_DRYER_GAIN_FLOOR_MC_S_PER_PCT 35U
-#define ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT   105U
+#define ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT   140U
 
 #endif
