@@ -372,13 +372,15 @@ def test_a_manual_retarget_mid_print_holds_until_the_print_ends() -> None:
     step(watch, stats, "printing")
     mcu.subscriptions[DRYER_STATE](state_frame(state=2))
     report(mcu, cold=1, rh=550, bound=0)
-    watch.poll(1.0)  # inside the settle time: the report may predate the start
+    settle = ace2k_dryer_print.SETTLE_S
+    retarget = ace2k_dryer_print.RETARGET_S
+    watch.poll(settle - 0.1)  # inside the settle time: the report may predate the start
     assert watch.ours
-    watch.poll(10.0)  # running, no longer bound: seen once, the two reports may disagree
+    watch.poll(settle)  # settled; running, no longer bound: seen once, the reports may disagree
     assert watch.ours
-    watch.poll(10.5)  # still under 1 s since
+    watch.poll(settle + retarget / 2)  # still under RETARGET_S since
     assert watch.ours
-    watch.poll(11.0)  # ACEK_DRY retargeted it: running, no longer bound, 1 s on
+    watch.poll(settle + retarget)  # ACEK_DRY retargeted it: no longer bound, RETARGET_S on
     assert not watch.ours
     assert watch.blocked
     mcu.subscriptions[DRYER_STATE](state_frame(state=0))  # the manual cycle ended
@@ -396,7 +398,7 @@ def test_a_cycle_that_ends_by_its_time_starts_again_despite_a_stale_state() -> N
     step(watch, stats, "printing")
     mcu.subscriptions[DRYER_STATE](state_frame(state=2))  # heating
     report(mcu, cold=1, rh=550, bound=1)
-    watch.poll(6.0)
+    watch.poll(ace2k_dryer_print.SETTLE_S)
     # The cycle ends by its time: the modes' report shows it unbound before the dryer's report
     # shows it over.
     report(mcu, cold=1, rh=550, bound=0)
@@ -420,7 +422,7 @@ def test_a_retarget_seen_once_then_bound_again_starts_its_wait_over() -> None:
     report(mcu, cold=1, rh=550, bound=0)
     watch.poll(12.0)  # seen once more, from here
     assert watch.ours
-    watch.poll(13.0)
+    watch.poll(12.0 + ace2k_dryer_print.RETARGET_S)
     assert watch.blocked
 
 

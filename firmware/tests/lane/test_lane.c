@@ -65,6 +65,9 @@ static void primed(struct ace2k_lane *l, struct ace2k_fake_counters *f)
 {
     *f = (struct ace2k_fake_counters){ 0 };
     ace2k_lane_init(l, &fake_ops, f);
+    for (uint8_t i = 0; i < ACE2K_LANE_COUNT; i++) {
+        ace2k_lane_polarity_assume(l, i, ACE2K_LANE_POLARITY_NORMAL);
+    }
     ace2k_lane_tick(l, 10, true);
 }
 
@@ -1356,6 +1359,225 @@ TEST(motor_travel_counts_across_the_tach_wrap_and_wraps_its_micrometres)
     f.fg[0] = 1230U; /* 1235 pulses across the wrap */
     ace2k_lane_tick(&l, 20, true);
     ASSERT_EQ(ace2k_lane_motor_fwd_um(&l, 0), 100000);
+}
+
+/* An unknown-polarity lane on a primed instance. */
+static void primed_unknown(struct ace2k_lane *l, struct ace2k_fake_counters *f)
+{
+    primed(l, f);
+    ace2k_lane_polarity_assume(l, 0, ACE2K_LANE_POLARITY_UNKNOWN);
+}
+
+TEST(polarity_unknown_at_init)
+{
+    struct ace2k_fake_counters f = { .enc = { 0 } };
+    struct ace2k_lane l;
+    ace2k_lane_init(&l, &fake_ops, &f);
+    for (uint8_t i = 0; i < ACE2K_LANE_COUNT; i++) {
+        ASSERT_EQ(ace2k_lane_polarity(&l, i), ACE2K_LANE_POLARITY_UNKNOWN);
+    }
+    ASSERT_EQ(ace2k_lane_polarity(&l, 9), ACE2K_LANE_POLARITY_UNKNOWN);
+}
+
+TEST(polarity_forward_negative_decides_reversed)
+{
+    struct ace2k_lane l;
+    struct ace2k_fake_counters f;
+    primed_unknown(&l, &f);
+    uint32_t now = 10;
+    ASSERT_EQ(ace2k_lane_move(&l, 0, ACE2K_LANE_FORWARD, 100000, 30000, now), 0);
+    int32_t start = l.lane[0].move.enc_start;
+    run_ticks(&l, &f, &now, 7, 4, -1);
+    ASSERT_EQ(ace2k_lane_polarity(&l, 0), ACE2K_LANE_POLARITY_UNKNOWN);
+    ASSERT_EQ(ace2k_lane_encoder_count(&l, 0), start + 7);
+    ASSERT_EQ(ace2k_lane_polarity_take_changed(&l), 0);
+    run_ticks(&l, &f, &now, 1, 4, -1);
+    ASSERT_EQ(ace2k_lane_polarity(&l, 0), ACE2K_LANE_POLARITY_REVERSED);
+    ASSERT_EQ(ace2k_lane_polarity_take_changed(&l), 0x01);
+    ASSERT_EQ(ace2k_lane_polarity_take_changed(&l), 0);
+    ASSERT_EQ(ace2k_lane_encoder_count(&l, 0), start + 8);
+}
+
+TEST(polarity_forward_positive_decides_normal)
+{
+    struct ace2k_lane l;
+    struct ace2k_fake_counters f;
+    primed_unknown(&l, &f);
+    uint32_t now = 10;
+    ASSERT_EQ(ace2k_lane_move(&l, 0, ACE2K_LANE_FORWARD, 100000, 30000, now), 0);
+    int32_t start = l.lane[0].move.enc_start;
+    run_ticks(&l, &f, &now, 7, 4, 1);
+    ASSERT_EQ(ace2k_lane_polarity(&l, 0), ACE2K_LANE_POLARITY_UNKNOWN);
+    run_ticks(&l, &f, &now, 1, 4, 1);
+    ASSERT_EQ(ace2k_lane_polarity(&l, 0), ACE2K_LANE_POLARITY_NORMAL);
+    ASSERT_EQ(ace2k_lane_polarity_take_changed(&l), 0x01);
+    ASSERT_EQ(ace2k_lane_encoder_count(&l, 0), start + 8);
+}
+
+TEST(polarity_reverse_first_move_decides_reversed)
+{
+    struct ace2k_lane l;
+    struct ace2k_fake_counters f;
+    primed_unknown(&l, &f);
+    uint32_t now = 10;
+    ASSERT_EQ(ace2k_lane_move(&l, 0, ACE2K_LANE_REVERSE, 100000, 30000, now), 0);
+    int32_t start = l.lane[0].move.enc_start;
+    run_ticks(&l, &f, &now, 7, 4, 1);
+    ASSERT_EQ(ace2k_lane_polarity(&l, 0), ACE2K_LANE_POLARITY_UNKNOWN);
+    run_ticks(&l, &f, &now, 1, 4, 1);
+    ASSERT_EQ(ace2k_lane_polarity(&l, 0), ACE2K_LANE_POLARITY_REVERSED);
+    ASSERT_EQ(ace2k_lane_encoder_count(&l, 0), start - 8);
+}
+
+TEST(polarity_unknown_short_move_done)
+{
+    struct ace2k_lane l;
+    struct ace2k_fake_counters f;
+    primed_unknown(&l, &f);
+    uint32_t now = 10;
+    ASSERT_EQ(ace2k_lane_move(&l, 0, ACE2K_LANE_FORWARD, 1000, 9000, now), 0);
+    run_ticks(&l, &f, &now, 1, 1, -1);
+    ASSERT_TRUE(!ace2k_lane_is_moving(&l, 0));
+    struct ace2k_lane_result r;
+    ASSERT_TRUE(ace2k_lane_pop_result(&l, 0, &r));
+    ASSERT_EQ(r.outcome, ACE2K_LANE_DONE);
+    ASSERT_TRUE(r.filament_um > 0);
+}
+
+TEST(polarity_decision_mid_move_no_step)
+{
+    struct ace2k_lane l;
+    struct ace2k_fake_counters f;
+    primed_unknown(&l, &f);
+    uint32_t now = 10;
+    ASSERT_EQ(ace2k_lane_move(&l, 0, ACE2K_LANE_FORWARD, 50000, 30000, now), 0);
+    ASSERT_EQ(l.lane[0].move.target_counts, 41);
+    int32_t prev = ace2k_lane_encoder_count(&l, 0);
+    for (int i = 0; i < 41; i++) {
+        run_ticks(&l, &f, &now, 1, 4, -1);
+        int32_t c = ace2k_lane_encoder_count(&l, 0);
+        ASSERT_EQ(c, prev + 1);
+        prev = c;
+    }
+    ASSERT_EQ(ace2k_lane_polarity(&l, 0), ACE2K_LANE_POLARITY_REVERSED);
+    ASSERT_TRUE(!ace2k_lane_is_moving(&l, 0));
+    struct ace2k_lane_result r;
+    ASSERT_TRUE(ace2k_lane_pop_result(&l, 0, &r));
+    ASSERT_EQ(r.outcome, ACE2K_LANE_DONE);
+}
+
+TEST(polarity_unknown_chatter_gains_nothing)
+{
+    struct ace2k_lane l;
+    struct ace2k_fake_counters f;
+    primed_unknown(&l, &f);
+    uint32_t now = 10;
+    ASSERT_EQ(ace2k_lane_move(&l, 0, ACE2K_LANE_FORWARD, 20000, 30000, now), 0);
+    int32_t start = l.lane[0].move.enc_start;
+    uint32_t end_ms = l.lane[0].move.deadline_ms + 200U; /* past the deadline, with a margin */
+    for (int i = 0; now < end_ms; i++) {
+        run_ticks(&l, &f, &now, 1, 4, (i % 2 == 0) ? 1 : -1);
+        int32_t gain = ace2k_lane_encoder_count(&l, 0) - start;
+        ASSERT_TRUE(gain == 0 || gain == 1);
+    }
+    ASSERT_EQ(ace2k_lane_polarity(&l, 0), ACE2K_LANE_POLARITY_UNKNOWN);
+    ASSERT_TRUE(!ace2k_lane_is_moving(&l, 0));
+    struct ace2k_lane_result r;
+    ASSERT_TRUE(ace2k_lane_pop_result(&l, 0, &r));
+    ASSERT_EQ(r.outcome, ACE2K_LANE_TIMEOUT);
+}
+
+TEST(polarity_unknown_a_few_counts_against_a_burst_stay_undecided)
+{
+    struct ace2k_lane l;
+    struct ace2k_fake_counters f;
+    primed_unknown(&l, &f);
+    uint32_t now = 10;
+    ASSERT_EQ(ace2k_lane_move(&l, 0, ACE2K_LANE_FORWARD, 100000, 30000, now), 0);
+    run_ticks(&l, &f, &now, 3, 4, -1);
+    ace2k_lane_stop(&l, 0, now);
+    ASSERT_TRUE(!ace2k_lane_is_moving(&l, 0));
+    ASSERT_EQ(ace2k_lane_polarity(&l, 0), ACE2K_LANE_POLARITY_UNKNOWN);
+    ASSERT_EQ(ace2k_lane_polarity_take_changed(&l), 0);
+}
+
+TEST(polarity_counts_raw_without_move)
+{
+    struct ace2k_lane l;
+    struct ace2k_fake_counters f;
+    primed_unknown(&l, &f);
+    uint32_t now = 10;
+    run_ticks(&l, &f, &now, 5, 0, -1);
+    ASSERT_EQ(ace2k_lane_encoder_count(&l, 0), -5);
+    ASSERT_EQ(ace2k_lane_polarity(&l, 0), ACE2K_LANE_POLARITY_UNKNOWN);
+    ASSERT_EQ(l.lane[0].polarity_evidence, 0);
+    ASSERT_EQ(ace2k_lane_move(&l, 0, ACE2K_LANE_FORWARD, 100000, 30000, now), 0);
+    run_ticks(&l, &f, &now, 7, 4, -1);
+    ASSERT_EQ(ace2k_lane_polarity(&l, 0), ACE2K_LANE_POLARITY_UNKNOWN);
+    run_ticks(&l, &f, &now, 1, 4, -1);
+    ASSERT_EQ(ace2k_lane_polarity(&l, 0), ACE2K_LANE_POLARITY_REVERSED);
+}
+
+TEST(polarity_reversed_negates_later_deltas)
+{
+    struct ace2k_lane l;
+    struct ace2k_fake_counters f;
+    primed(&l, &f);
+    ace2k_lane_polarity_assume(&l, 0, ACE2K_LANE_POLARITY_REVERSED);
+    uint32_t now = 10;
+    run_ticks(&l, &f, &now, 3, 0, -1);
+    ASSERT_EQ(ace2k_lane_encoder_count(&l, 0), 3);
+}
+
+TEST(polarity_reset_keeps_polarity)
+{
+    struct ace2k_lane l;
+    struct ace2k_fake_counters f;
+    primed_unknown(&l, &f);
+    uint32_t now = 10;
+    ASSERT_EQ(ace2k_lane_move(&l, 0, ACE2K_LANE_FORWARD, 100000, 30000, now), 0);
+    run_ticks(&l, &f, &now, 8, 4, -1);
+    ASSERT_EQ(ace2k_lane_polarity(&l, 0), ACE2K_LANE_POLARITY_REVERSED);
+    ace2k_lane_stop(&l, 0, now);
+    ASSERT_EQ(ace2k_lane_reset(&l, 0), 0);
+    run_ticks(&l, &f, &now, 1, 0, 0);
+    ASSERT_EQ(ace2k_lane_encoder_count(&l, 0), 0);
+    ASSERT_EQ(ace2k_lane_polarity(&l, 0), ACE2K_LANE_POLARITY_REVERSED);
+}
+
+TEST(polarity_forget_refused_while_moving)
+{
+    struct ace2k_lane l;
+    struct ace2k_fake_counters f;
+    primed(&l, &f);
+    ace2k_lane_polarity_assume(&l, 0, ACE2K_LANE_POLARITY_REVERSED);
+    uint32_t now = 10;
+    ASSERT_EQ(ace2k_lane_move(&l, 0, ACE2K_LANE_FORWARD, 100000, 30000, now), 0);
+    ASSERT_EQ(ace2k_lane_polarity_forget(&l, 0), -ACE2K_EREFUSED);
+    ASSERT_EQ(ace2k_lane_polarity(&l, 0), ACE2K_LANE_POLARITY_REVERSED);
+    ASSERT_EQ(ace2k_lane_polarity_take_changed(&l), 0);
+    ASSERT_EQ(ace2k_lane_polarity_forget(&l, 7), -ACE2K_EINVAL);
+    ace2k_lane_stop(&l, 0, now);
+    ASSERT_EQ(ace2k_lane_polarity_forget(&l, 0), 0);
+    ASSERT_EQ(ace2k_lane_polarity(&l, 0), ACE2K_LANE_POLARITY_UNKNOWN);
+    ASSERT_EQ(ace2k_lane_polarity_take_changed(&l), 0x01);
+}
+
+TEST(polarity_evidence_across_moves)
+{
+    struct ace2k_lane l;
+    struct ace2k_fake_counters f;
+    primed_unknown(&l, &f);
+    uint32_t now = 10;
+    for (int i = 0; i < 4; i++) {
+        ASSERT_EQ(ace2k_lane_polarity(&l, 0), ACE2K_LANE_POLARITY_UNKNOWN);
+        ASSERT_EQ(ace2k_lane_move(&l, 0, ACE2K_LANE_FORWARD, 1000, 9000, now), 0);
+        run_ticks(&l, &f, &now, 1, 1, -2);
+        ASSERT_TRUE(!ace2k_lane_is_moving(&l, 0));
+        struct ace2k_lane_result r;
+        ASSERT_TRUE(ace2k_lane_pop_result(&l, 0, &r));
+    }
+    ASSERT_EQ(ace2k_lane_polarity(&l, 0), ACE2K_LANE_POLARITY_REVERSED);
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)

@@ -28,8 +28,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Callable, Literal, Protocol
 
 try:
+    from .ace2k_link import ENV_REPORT_S
     from .ace2k_units import UnitError
 except ImportError:  # the host tests put klippy/extras on the path and import by bare name
+    from ace2k_link import ENV_REPORT_S  # type: ignore[import-not-found, no-redef]
     from ace2k_units import UnitError  # type: ignore[import-not-found, no-redef]
 
 if TYPE_CHECKING:
@@ -50,7 +52,7 @@ if TYPE_CHECKING:
         def resolve(self, name: object, key: str = "UNIT=") -> UnitProto | None: ...
 
 
-REPORT_TIME = 1.0
+REPORT_TIME = ENV_REPORT_S  # the unit reports the environment at this period
 SENSORS = {"ptc_left": 0x1, "ptc_right": 0x2, "chamber": 0x4}
 
 

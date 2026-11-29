@@ -882,6 +882,7 @@ void ace2k_dryer_status(const struct ace2k_dryer *self, struct ace2k_dryer_statu
 {
     *out = (struct ace2k_dryer_status){ 0 };
     out->state = self->state;
+    out->total_min = self->total_min;
     out->target_c = self->target_c;
     out->fault = self->fault;
     out->notices = self->notices;

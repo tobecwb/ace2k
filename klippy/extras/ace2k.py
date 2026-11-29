@@ -8,8 +8,10 @@ reads the device identifier of the unit (``ace2k_uid_query``).
 At connect, the module sends the insert band of every lane as an init command. The band is the
 ``laneN_insert_mv`` override, or ``ace2k_sensors_thresholds_reset`` to return to the band of the
 unit. So a changed or removed override never resets the MCU. The periodic reports also start as
-init commands: ``ace2k_sensors_state`` at 10 Hz, and ``ace2k_env_state``, ``ace2k_lane_counters``
-and ``ace2k_mains_state`` at 1 Hz.
+init commands: ``ace2k_sensors_state`` every second (every 0.1 s on an image without the stop on
+the plunger), ``ace2k_lane_counters`` every second, and ``ace2k_env_state`` and
+``ace2k_mains_state`` every 5 s. Between sensors reports the switches follow
+``ace2k_sensors_event``.
 
 Then the module asks for the bands in use. The answer is one report frame for the four lanes, and
 it has no timeout of its own. So the module asks once more after 1.5 s if the frame has not
@@ -37,6 +39,9 @@ G-codes:
 - ``ACEK_COUNTERS_RESET`` sets the encoder and tach counters of one lane, or of all four, to
   zero. The module and the unit both refuse it while a lane moves or is busy. An older firmware
   takes the command without confirming it.
+- ``ACEK_ENCODER_TEST_INVERT`` is a bench test: it inverts the count of one lane's encoder
+  (``LANE=<1-4> INVERT=<0|1>``) and the lane learns its polarity again. The unit refuses it while
+  the lane moves or is busy. An image without the command answers that it lacks it.
 - ``ACEK_HEALTH`` shows the two masks of the self-test by name. It shows ``not run yet`` before the
   first full pass of the firmware, and ``unknown`` when the unit does not answer. ``RUN=1`` runs
   the test again and reads the result 2.5 s later. If the unit still reports the pass that was
@@ -91,11 +96,14 @@ try:
         LANE_REPORT_S,
         LANES,
         MAINS_REPORT_S,
+        SENSORS_REPORT_FAST_S,
         SENSORS_REPORT_S,
         NoAnswerError,
         ask,
         constant_or_none,
+        optional_command,
         probe_format,
+        probe_optional,
         query_mutex,
         refuse_format,
         subscribe_response,
@@ -125,11 +133,14 @@ except ImportError:  # the host tests import by bare name, with klippy/extras on
         LANE_REPORT_S,
         LANES,
         MAINS_REPORT_S,
+        SENSORS_REPORT_FAST_S,
         SENSORS_REPORT_S,
         NoAnswerError,
         ask,
         constant_or_none,
+        optional_command,
         probe_format,
+        probe_optional,
         query_mutex,
         refuse_format,
         subscribe_response,
@@ -159,6 +170,8 @@ if TYPE_CHECKING:
 
 
 KIND_NAMES = {0: "insert", 1: "rest", 2: "pushed", 3: "pulled", 4: "cutout"}
+# The per-lane switches of the sensors report and of a sensors event.
+LANE_SWITCHES = ("insert", "rest", "pushed")
 CAL_NAMES = {0: "default", 1: "factory", 2: "config"}
 VALID_NAMES = {0x1: "ntc_left", 0x2: "ntc_right", 0x4: "chamber", 0x8: "vdda"}
 # ace2k_mains_state hz10 values that are not frequencies (docs/protocol.md): shown by name
@@ -172,6 +185,19 @@ SCALE_CHANGE_MARGIN_S = 0.2
 RESET_CMD = "ace2k_lane_counters_reset lane=%c"
 # The answer of the unit to the reset. An older dictionary has the command without this answer.
 RESET_RESP = "ace2k_lane_counters_reset_response lane=%c accepted=%c"
+# The encoder polarity of each lane (unreleased). The unit decides it by itself from the first
+# move and reports it when it changes; the host asks once at connect, because a host-only
+# RESTART leaves the unit decided (a FIRMWARE_RESTART resets the unit, which learns again).
+POLARITY_QUERY = "ace2k_lane_polarity_query"
+POLARITY_REPORT = "ace2k_lane_polarity states=%*s"
+POLARITY_NAMES = {0: "unknown", 1: "normal", 2: "reversed"}
+POLARITY_LOG = {
+    1: "encoder counts with the motor",
+    2: "encoder counts reversed; the unit corrects it",
+}
+# Bench test: invert the count of one lane and let it learn its polarity again.
+INVERT_CMD = "ace2k_lane_encoder_invert lane=%c invert=%c"
+INVERT_RESP = "ace2k_lane_encoder_invert_response lane=%c accepted=%c"
 THRESHOLDS_QUERY = "ace2k_sensors_thresholds_query"
 LANE_COUNTERS_QUERY = "ace2k_lane_counters_query rest_ticks=%u"
 # The motor's travel each way (an image since v0.13.0). It is off at boot, and runs at
@@ -179,6 +205,9 @@ LANE_COUNTERS_QUERY = "ace2k_lane_counters_query rest_ticks=%u"
 MOTOR_QUERY = "ace2k_lane_motor_query rest_ticks=%u"
 MOTOR_REPORT = "ace2k_lane_motor fwd_um=%*s back_um=%*s"
 MOTOR_REPORT_S = 1.0
+# The unit sends this, with no field, when it was without its host: it has stopped every periodic
+# report, and the host asks for each again (resend_reports).
+REPORTS_OFF_FMT = "ace2k_reports_off"
 U32 = 1 << 32
 # The constant that says the image takes every key as an init command (see Ace2k.keys_as_init).
 KEYS_AS_INIT_CONSTANT = "ACE2K_KEYS_AS_INIT"
@@ -190,6 +219,7 @@ VALID_CHAMBER = 0x4  # the chamber bit of the env report; the humidity is valid 
 # in its dictionary. The four report queries share the signature "rest_ticks=%u". The health
 # query takes no argument, and the host polls it (the period is None, so it has no init command).
 SUBSYSTEMS = (
+    # _build_config replaces the sensors period by SENSORS_REPORT_S or _FAST_S, by the feed's stop
     ("sensors", "CONFIG_ACE2K_SENSORS", "ace2k_sensors_query", SENSORS_REPORT_S),
     ("env", "CONFIG_ACE2K_ENV", "ace2k_env_query", ENV_REPORT_S),
     ("lane", "CONFIG_ACE2K_LANE", LANE_COUNTERS_QUERY.split(maxsplit=1)[0], LANE_REPORT_S),
@@ -307,7 +337,6 @@ class Ace2k(UnitHealth):
         # The commands that are sent after the connect. _build_config builds each one once, for a
         # subsystem that the firmware has. They are None until then.
         self.thresholds_cmd: Command | None = None
-        self.counters_period_cmd: Command | None = None
         self.motor_cmd = None
         self.motor_watchers = 0
         self.reset_query: QueryCommand | None = None
@@ -342,6 +371,11 @@ class Ace2k(UnitHealth):
         self.register_command(
             "ACEK_COUNTERS_RESET", self.cmd_ACEK_COUNTERS_RESET, self.cmd_ACEK_COUNTERS_RESET_help
         )
+        self.register_command(
+            "ACEK_ENCODER_TEST_INVERT",
+            self.cmd_ACEK_ENCODER_TEST_INVERT,
+            self.cmd_ACEK_ENCODER_TEST_INVERT_help,
+        )
         self.register_command("ACEK_HEALTH", self.cmd_ACEK_HEALTH, self.cmd_ACEK_HEALTH_help)
 
     def _add_dryer(self, config: Config, suffix: str) -> None:
@@ -353,6 +387,12 @@ class Ace2k(UnitHealth):
 
     def _init_reports(self) -> None:
         """Set the report fields (lanes, mains, environment, listeners) before any report."""
+        self.polarity_cmd: Command | None = None  # None: an image without the polarity message
+        self.invert_query: QueryCommand | None = None  # None: an image without the bench test
+        # The period of each periodic report of this module now, by subsystem (see
+        # resend_reports): the one _build_config chose, or the one set_counters_period set. Each
+        # entry holds the query command of the report (built once, as its probe) and the seconds.
+        self.reports: dict[str, tuple[Command, float]] = {}
         # The sensors and counters of each lane, as get_status hands them to Klipper.
         self.lanes: list[LaneStatus] = [
             dict(
@@ -366,6 +406,7 @@ class Ace2k(UnitHealth):
                 source=None,
                 encoder_um=None,
                 fg=None,
+                encoder_polarity=None,  # "unknown", "normal" or "reversed" once reported
             )
             for _ in range(LANES)
         ]
@@ -668,9 +709,12 @@ class Ace2k(UnitHealth):
         # The MCU (re)starts with its motor report off, so no watch is on.
         self.motor_watchers = 0
         self._forget_motor()
-        for name, flag, query, report_s in SUBSYSTEMS:
+        self.reports = {}
+        for name, flag, query, default_s in SUBSYSTEMS:
+            report_s = default_s
             probe = query if report_s is None else f"{query} rest_ticks=%u"
-            if self.mcu.try_lookup_command(probe) is None:
+            report_cmd = self.mcu.try_lookup_command(probe)
+            if report_cmd is None:
                 logging.warning(
                     "%s firmware built without %s; %s disabled", self.head(), flag, name
                 )
@@ -678,10 +722,15 @@ class Ace2k(UnitHealth):
             self.present.add(name)
             if name == "sensors":
                 self._build_bands()  # before the sensors reports start, as config commands were
+                # The feed's config callback ran before this one, so has_stop_when is decided.
+                # With the stop on the plunger the unit's sensor events carry the changes and
+                # the report is the safety net; without it the host makes the taut stops from it.
+                report_s = SENSORS_REPORT_S if self.feed.has_stop_when else SENSORS_REPORT_FAST_S
             if report_s is None:
                 continue
             ticks = self.mcu.seconds_to_clock(report_s)
             self.mcu.add_config_cmd(f"{query} rest_ticks={ticks}", is_init=True)
+            self.reports[name] = (report_cmd, report_s)
         if "sensors" in self.present:
             self._subscribe(
                 self._handle_sensors_state,
@@ -719,13 +768,22 @@ class Ace2k(UnitHealth):
         if "sensors" in self.present:
             self.thresholds_cmd = self.mcu.lookup_command(THRESHOLDS_QUERY)
         if "lane" in self.present:
-            self.counters_period_cmd = self.mcu.lookup_command(LANE_COUNTERS_QUERY)
             if self.reset_confirmed:
                 self.reset_query = self.mcu.lookup_query_command(RESET_CMD, RESET_RESP)
             else:
                 self.reset_cmd = self.mcu.try_lookup_command(RESET_CMD)  # None: no reset at all
+            if probe_optional(self.printer, self.mcu, self.section, POLARITY_REPORT):
+                subscribe_response(self.mcu, self._handle_lane_polarity, POLARITY_REPORT)
+            self.polarity_cmd = optional_command(
+                self.printer, self.mcu, self.section, POLARITY_QUERY
+            )
+            if probe_optional(self.printer, self.mcu, self.section, INVERT_RESP):
+                self.invert_query = self.mcu.lookup_query_command(INVERT_CMD, INVERT_RESP)
         if "health" in self.present:
             self._build_health()
+        # An image without the frame subscribes nothing; one with another format is refused.
+        if probe_optional(self.printer, self.mcu, self.section, REPORTS_OFF_FMT):
+            subscribe_response(self.mcu, self._handle_reports_off, REPORTS_OFF_FMT)
 
     def _reset_confirmation(self) -> bool:
         """Return True if the firmware answers a counters reset (RESET_RESP, see probe_format).
@@ -772,6 +830,8 @@ class Ace2k(UnitHealth):
         frame, and a lost frame raises no timeout. So a timer asks once more, and then warns.
         """
         self._check_uids()
+        if self.polarity_cmd is not None:
+            self.polarity_cmd.send()  # the answer is the report frame of _handle_lane_polarity
         if "sensors" in self.present:
             assert self.thresholds_cmd is not None  # _build_commands built it with the sensors
             self.thresholds_cmd.send()
@@ -804,9 +864,8 @@ class Ace2k(UnitHealth):
         insert_mv = struct.unpack(f"<{LANES}H", params["insert_mv"])
         empty_mv = struct.unpack(f"<{LANES}H", params["empty_mv"])
         for i, lane in enumerate(self.lanes):
-            lane["insert"] = bool(sw & (1 << i))
-            lane["rest"] = bool(sw & (1 << (SWITCH_REST_SHIFT + i)))
-            lane["pushed"] = bool(sw & (1 << (SWITCH_PUSHED_SHIFT + i)))
+            for name, shift in zip(LANE_SWITCHES, (0, SWITCH_REST_SHIFT, SWITCH_PUSHED_SHIFT)):
+                lane[name] = bool(sw & (1 << (shift + i)))
             lane["insert_mv"] = insert_mv[i]
             lane["empty_mv"] = empty_mv[i]
         self.pulled_any = bool(sw & (1 << SWITCH_PULLED_ANY_BIT))
@@ -817,13 +876,25 @@ class Ace2k(UnitHealth):
 
     def _handle_sensors_event(self, params: Params) -> None:
         lane = params["lane"]
+        kind = KIND_NAMES.get(params["kind"])
         logging.info(
             "%s lane=%s kind=%s level=%d",
             self.head("sensors event"),
             "-" if lane == SENSORS_NO_LANE else self.lane_text(lane),
-            KIND_NAMES.get(params["kind"], params["kind"]),
+            kind or params["kind"],
             params["level"],
         )
+        # Apply the event here, on the serial thread like the report handler, so the order of
+        # arrival is kept. An unknown kind changes nothing.
+        level = bool(params["level"])
+        if kind in LANE_SWITCHES:
+            if lane >= LANES:
+                return
+            self.lanes[lane][kind] = level
+        elif kind == "pulled":
+            self.pulled_any = level
+        elif kind == "cutout":
+            self.cutout = level
 
     def _handle_thresholds(self, params: Params) -> None:
         low_mv = struct.unpack(f"<{LANES}H", params["low_mv"])
@@ -877,6 +948,14 @@ class Ace2k(UnitHealth):
         for cb in self.counter_listeners:
             cb(receive_time, encoder_um)
 
+    def _handle_lane_polarity(self, params: Params) -> None:
+        """Store the polarity of each lane and log each decision once (serial thread)."""
+        for i, state in enumerate(params["states"][:LANES]):
+            name = POLARITY_NAMES.get(state, "unknown")
+            if self.lanes[i]["encoder_polarity"] != name and state in POLARITY_LOG:
+                logging.info("%s lane %d: %s", self.head(), i + 1, POLARITY_LOG[state])
+            self.lanes[i]["encoder_polarity"] = name
+
     def _follow_scale_change(self, lane: int, raw: int, receive_time: float) -> None:
         """Handle a frame for a lane whose scale changed live, before any frame at the new scale.
 
@@ -912,9 +991,33 @@ class Ace2k(UnitHealth):
 
         A firmware built without the lane counters does nothing."""
         if "lane" in self.present:
-            ticks = self.mcu.seconds_to_clock(seconds)
-            assert self.counters_period_cmd is not None  # built together with the lane counters
-            self.counters_period_cmd.send([ticks])
+            command, _old = self.reports["lane"]  # set together with the lane counters
+            command.send([self.mcu.seconds_to_clock(seconds)])
+            self.reports["lane"] = (command, seconds)
+
+    def _handle_reports_off(self, params: Params) -> None:  # noqa: ARG002
+        """The unit was without its host (the serial thread): hand the work to the reactor."""
+        self.reactor.register_async_callback(lambda _eventtime: self._reports_off())
+
+    def _reports_off(self) -> None:
+        """Ask again for every periodic report, each at its period now.
+
+        A module that the image lacks, or that is not built yet, sends nothing."""
+        logging.warning(
+            "%s the unit was without its host; its reports are asked again", self.head()
+        )
+        self.resend_reports()
+        for module in (self.feed, self.rfid, self.dryer, self.dryer_mode):
+            module.resend_reports()
+
+    def resend_reports(self) -> None:
+        """Send the report queries of this module again, each at its period now.
+
+        The motor report only while a module watches it."""
+        for command, seconds in self.reports.values():
+            command.send([self.mcu.seconds_to_clock(seconds)])
+        if self.motor_cmd is not None and self.motor_watchers > 0:
+            self.motor_cmd.send([self.mcu.seconds_to_clock(MOTOR_REPORT_S)])
 
     @property
     def has_motor_travel(self) -> bool:
@@ -1034,6 +1137,7 @@ class Ace2k(UnitHealth):
             "aux_mv": self.aux_mv,
             "sensors_age_ms": self.age_ms,
             "sensors_reports": self.sensors_reports,
+            "feed_reports": self.feed.reports,
             "motor_reports": self.motor_reports,
             "mains_hz": self.mains_hz,
             # Why mains_hz is None after a report: "missed edge" or "stale". Otherwise None.
@@ -1074,6 +1178,11 @@ class Ace2k(UnitHealth):
                 f" {lane['low_mv']}-{lane['high_mv']} mV {lane['source']})"
                 f" empty={lane['empty_mv']} mV rest={lane['rest']} pushed={lane['pushed']}"
                 f" encoder={status['encoder_mm']} mm fg={lane['fg']}"
+                + (
+                    f" polarity={lane['encoder_polarity']}"
+                    if lane["encoder_polarity"] in ("normal", "reversed")
+                    else ""
+                )
             )
         if self.feed.present:
             lines.extend(self.feed.status_lines())
@@ -1176,6 +1285,26 @@ class Ace2k(UnitHealth):
             raise gcmd.error("ace2k: counters reset refused: a lane is moving or busy")
         self._drop_scale_changes(index)
         gcmd.respond_info(f"ace2k: counters reset ({which})")
+
+    cmd_ACEK_ENCODER_TEST_INVERT_help = (
+        "Bench test: invert one lane's encoder count and let the lane learn its polarity again: "
+        "LANE=<1-4> INVERT=<0|1>"
+    )
+
+    def cmd_ACEK_ENCODER_TEST_INVERT(self, gcmd: GCodeCommand) -> None:
+        if self.invert_query is None:
+            raise gcmd.error("ace2k: this firmware lacks the encoder invert command")
+        index = gcmd.get_int("LANE", minval=1, maxval=LANES) - 1
+        invert = gcmd.get_int("INVERT", minval=0, maxval=1)
+        try:
+            params = ask(
+                self.printer, self.mcu, self.invert_query, [index, invert], "encoder invert"
+            )
+        except NoAnswerError as e:
+            raise gcmd.error(str(e)) from None
+        if not params["accepted"]:
+            raise gcmd.error("ace2k: encoder invert refused (lane busy)")
+        gcmd.respond_info(f"ace2k: encoder invert accepted (lane {index + 1})")
 
 
 def load_config(config: Config) -> Ace2k:

@@ -1,4 +1,5 @@
-/* What: a stopped unit goes quiet: after Klipper's shutdown it drops every report and event its
+/* What: a stopped unit goes quiet (not the link loss, link_quiet.h, which stops only the periodic
+ * reports): after Klipper's shutdown it drops every report and event its
  * bindings send, until the reset.
  * How: the transmit try (ace2k_board/tx.c) asks ace2k_quiet_drop() before each frame.
  * Depends on: core/util.h (ace2k_time_after). */

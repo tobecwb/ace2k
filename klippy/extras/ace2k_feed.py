@@ -168,6 +168,7 @@ try:
         ERROR_KINDS,
         EVENT_FMT,
         FAILED_KIND_NAMES,
+        FEED_QUERY_FMT,
         FF_FMT,
         FF_QUERY_FMT,
         FF_STATE_FMT,
@@ -275,6 +276,7 @@ except ImportError:  # the host tests import by bare name, with klippy/extras on
         ERROR_KINDS,
         EVENT_FMT,
         FAILED_KIND_NAMES,
+        FEED_QUERY_FMT,
         FF_FMT,
         FF_QUERY_FMT,
         FF_STATE_FMT,
@@ -470,6 +472,10 @@ class Ace2kFeed(FeedConnect, FeedMotion):
         self.start_query = self.speed_query = self.stop_when_query = self.last_query = None
         self.stop_cmd = self.clear_cmd = self.scale_cmd = self.load_set_cmd = None
         self.ff_base_cmd = self.ff_query_cmd = self.grip_cmd = self.park_cmd = None
+        # The period of the feed-forward counters now: the report period, or an automatic
+        # calibration's 0.1 s (set_counts_period). The connect starts it at the report period.
+        self.ff_period_s = 0.0
+        self.state_query_cmd: Command | None = None
         self.wait_cmd = None
         # The motion record of each lane (ace2k_feed_motion.LaneMotion). It holds the sequences,
         # the label of the stop, the accepted start and the waits. The state reports set the
@@ -697,6 +703,20 @@ class Ace2kFeed(FeedConnect, FeedMotion):
             ticks = self.mcu.seconds_to_clock(seconds)
             assert self.ff_query_cmd is not None  # the connect built it, because has_ff is set
             self.ff_query_cmd.send([ticks])
+            self.ff_period_s = seconds
+
+    def resend_reports(self) -> None:
+        """Ask again for the state report and the feed-forward counters, each at its period now.
+
+        The unit asks for this when it was without its host. A feed that the image lacks sends
+        nothing."""
+        if not self.present:
+            return
+        assert self.state_query_cmd is not None  # the connect built it, because present is set
+        self.state_query_cmd.send([self.mcu.seconds_to_clock(self.report_period_ms / 1000.0)])
+        if self.has_ff:
+            assert self.ff_query_cmd is not None  # the connect built it, because has_ff is set
+            self.ff_query_cmd.send([self.mcu.seconds_to_clock(self.ff_period_s)])
 
     def apply_scale(self, index: int, scale: float) -> None:
         """Use the encoder scale of a lane at once, and stage it for SAVE_CONFIG.

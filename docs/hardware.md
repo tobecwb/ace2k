@@ -470,6 +470,21 @@ delivered ≈ 195 mm of filament under a 1 kg spool (≈ 3 % slip in the drive g
 move's length is the encoder's travel. The position stop closes on the count, so a host that asks
 for 100 mm gets 100 mm of filament, whatever the gear slips. The tach drives the speed loop.
 
+**The sign is learned.** Each lane learns the sign of its encoder at every boot. The two encoder
+inputs of a unit can be wired the other way round. The count then runs negative when the filament
+goes toward the printer. The report in issue #22 showed such a unit.
+
+The lane watches its own motor move the filament. After 8 counts (about 10 mm) it knows whether
+the count follows the motor (`normal`) or runs against it (`reversed`). From then on the unit
+corrects a reversed lane. Every length and every position stop then reads in the sign above.
+
+Until the lane has decided, a move's travel is judged by its absolute value, as the original
+firmware does. Filament that moves while the motor is still keeps its raw sign until the decision.
+The decision is in RAM only. A power cycle clears it, and the next move decides it again.
+
+To test this on a unit whose wiring is normal, flip one lane's count on purpose with
+`ACEK_ENCODER_TEST_INVERT` ([`commands.md`](commands.md#acek_encoder_test_invert)).
+
 **Motor tach (FG) outputs**: **TIM4 CH1–4 on PB6–PB9**, one pulse train per lane, no direction
 (the rate per millimetre: [Motors](#motors)). ace2k counts them by input capture on the falling
 edge (initial value; either edge counts), one interrupt per pulse, with the inputs pulled up. With

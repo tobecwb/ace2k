@@ -13,8 +13,9 @@ G-codes:
   thermal cutout clears only with a power cycle, never with this command.
 - ``ACEK_FAN ON=0|1 [SECONDS=<1-600>]`` and ``ACEK_FLAP WHICH=bottom|rear OPEN=0|1`` control the
   outputs by hand. They are refused while the dryer holds them.
-- ``ACEK_DRYER_LOG`` shows the counters of the unit and its last eight faults or interrupted
-  cycles.
+- ``ACEK_DRY_FORGET`` forgets the learned heater rate; the next cycle learns it again.
+- ``ACEK_DRYER_LOG`` shows the counters of the unit, the heater rate and its last eight faults or
+  interrupted cycles.
 
 Another host module can start, stop and clear the dryer with ``start(target_c, minutes)``,
 ``stop()`` and ``clear()`` on this object. These work where a G-code cannot be used, such as in a
@@ -22,7 +23,7 @@ timer or an async callback. A refusal raises ``DryerRefused``. See ``docs/protoc
 
 Reports and events
 ------------------
-The reports ``ace2k_dryer_state`` and ``ace2k_airflow_state`` arrive at 1 Hz. They go into
+The reports ``ace2k_dryer_state`` and ``ace2k_airflow_state`` arrive every REPORT_S. They go into
 ``get_status()`` (``printer.ace2k.dryer``) and into ``ACEK_STATUS``. Every ``ace2k_dryer_event``
 is written to the log and sent as the Klipper event ``ace2k:dryer``. The event is one dict with
 ``kind``, ``arg``, and ``reason`` or ``lane`` by name.
@@ -71,10 +72,11 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Callable, Protocol, TypedDict
+from typing import TYPE_CHECKING, Callable, Protocol, TypedDict
 
 try:
     from .ace2k_link import (
+        SLOW_REPORT_S,
         NoAnswerError,
         ask,
         probe_format,
@@ -84,6 +86,7 @@ try:
     )
 except ImportError:  # the host tests import by bare name, with klippy/extras on the path
     from ace2k_link import (  # type: ignore[import-not-found, no-redef]
+        SLOW_REPORT_S,
         NoAnswerError,
         ask,
         probe_format,
@@ -116,7 +119,7 @@ MINUTES_MAX = 24 * 60
 FAN_SECONDS_MAX = 600  # ACE2K_AIRFLOW_FAN_MANUAL_MAX_S of the unit
 FAN_SECONDS_DEFAULT = 60
 HEATER_WATTS = 360.0
-REPORT_S = 1.0
+REPORT_S = SLOW_REPORT_S  # the dryer and airflow reports: no move waits on them
 GAIN_REREAD_S = 5.0  # the unit stores a learned rate shortly after the cycle ends
 READY_SEED_S = 0.1  # delay of the log read after klippy:ready; a query blocks, a handler must not
 LOG_ENTRIES = 8
@@ -252,7 +255,8 @@ GAIN_STATE = "ace2k_dryer_gain_state gain=%hu source=%c"
 FORGET_FMT = "ace2k_dryer_gain_forget"
 GAIN_SOURCE_NAMES = {0: "none", 1: "learning", 2: "learned", 3: "stored"}
 # a cycle that ends may have learned or stored a rate
-GAIN_EVENTS = ("done", "stopped", "fault", "stopped_link")
+# (a stopped_link follows the unit's own stopped event, so it needs no entry)
+GAIN_EVENTS = ("done", "stopped", "fault")
 FORGET_BUSY_TEXT = "a cycle is drying — forget once it stops"
 FORGET_OLD_FIRMWARE = "ace2k: this firmware does not learn the dryer's rate"
 GCODES = (
@@ -388,8 +392,8 @@ def fans_of(bits: int) -> dict[str, bool]:
 class DryerRefused(Exception):  # noqa: N818 — the interface's name (API_VERSION 13)
     """The unit refused a host call.
 
-    ``what`` is start, stop or clear. ``reason`` is the name from REFUSAL_NAMES, or "reason N"
-    for a code that this host does not know. ``code`` is the number from the unit."""
+    ``what`` is start, stop, clear or forget. ``reason`` is the name from REFUSAL_NAMES, or
+    "reason N" for a code that this host does not know. ``code`` is the number from the unit."""
 
     def __init__(self, what: str, code: int) -> None:
         self.what = what
@@ -412,7 +416,6 @@ class Ace2kDryer:
         # fields["duration"] comes from the unit, for every cycle (docs/protocol.md,
         # ace2k_dryer_total_query).
         self.total_query: QueryCommand | None = None  # None on an image without the command
-        self.total_timer: Any = None  # the read after a report entered a cycle, made on first use
         # Whether the last report was of a running cycle; None until the first since a connect.
         self.cycling: bool | None = None
         self.fields = Fields(
@@ -441,9 +444,12 @@ class Ace2kDryer:
         self.log_query: QueryCommand | None = None  # the query of the dryer log, built at connect
         self.gain_query: QueryCommand | None = None  # None on a firmware without the rate
         self.gain_reread = False  # the one more read of a rate still `learned`
-        self.gain_timer: Any = None  # the refresh after a cycle ends, made on first use
+        # the refresh after a cycle ends
+        self.gain_timer = self.reactor.register_timer(self._refresh_gain)
         self.ack_cmd: Command | None = None
         self.query_cmd: Command | None = None
+        # The queries of the periodic reports (airflow, dryer), built with their init commands.
+        self.report_cmds: list[Command] = []
         # The next sequence number to handle. It is None until the first state report after a
         # connect.
         self.next_seq: int | None = None
@@ -488,6 +494,15 @@ class Ace2kDryer:
     def _report(self, query: str) -> None:
         ticks = self.mcu.seconds_to_clock(REPORT_S)
         self.mcu.add_config_cmd(f"{query.split(maxsplit=1)[0]} rest_ticks={ticks}", is_init=True)
+        self.report_cmds.append(self.mcu.lookup_command(query))
+
+    def resend_reports(self) -> None:
+        """Ask again for the airflow and dryer reports, each at its period.
+
+        An image without them sends nothing."""
+        ticks = self.mcu.seconds_to_clock(REPORT_S)
+        for cmd in self.report_cmds:
+            cmd.send([ticks])
 
     def _forget_events(self) -> None:
         """Forget the event base at every connect.
@@ -505,6 +520,7 @@ class Ace2kDryer:
 
     def _build_config(self) -> None:
         self.airflow_present = self.dryer_present = False
+        self.report_cmds = []
         self._forget_events()
         present, detail = self._probe(FAN_FMT)
         if not present:
@@ -598,25 +614,23 @@ class Ace2kDryer:
             params = ask(self.printer, self.mcu, self.log_query, [0], "dryer log")
         except NoAnswerError as e:
             logging.warning("%s dryer log query failed: %s", self.unit.head(), e)
-            self._read_gain()
-            self._read_connect_total()
-            return self.reactor.NEVER
-        self.log_counters = self._counters(params)
-        c = self.log_counters
-        logging.info(
-            "%s %d cycles started, %d completed, %d faults, %.1f h of heating",
-            self.unit.head("dryer log"),
-            c["cycles_started"],
-            c["cycles_completed"],
-            c["faults"],
-            c["heat_s"] / 3600.0,
-        )
-        if c["cutout"]:
-            logging.warning(
-                "%s the thermal cutout tripped; the dryer stays refused until the unit"
-                " is power-cycled (a restart does not clear it)",
-                self.unit.head("dryer"),
+        else:
+            self.log_counters = self._counters(params)
+            c = self.log_counters
+            logging.info(
+                "%s %d cycles started, %d completed, %d faults, %.1f h of heating",
+                self.unit.head("dryer log"),
+                c["cycles_started"],
+                c["cycles_completed"],
+                c["faults"],
+                c["heat_s"] / 3600.0,
             )
+            if c["cutout"]:
+                logging.warning(
+                    "%s the thermal cutout tripped; the dryer stays refused until the unit"
+                    " is power-cycled (a restart does not clear it)",
+                    self.unit.head("dryer"),
+                )
         self._read_gain()
         self._read_connect_total()
         return self.reactor.NEVER
@@ -624,7 +638,8 @@ class Ace2kDryer:
     def _read_gain(self) -> bool:
         """Read the heater rate of the unit into the status.
 
-        It blocks, so call it from a G-code handler or a timer, never from a response handler.
+        It blocks, so call it from a G-code handler, a timer or an async callback, never from a
+        response handler.
         A firmware without the rate leaves the fields None. A unit that does not answer leaves
         the last values and logs a warning. Return False only when the unit did not answer."""
         if self.gain_query is None:
@@ -645,7 +660,8 @@ class Ace2kDryer:
     def _read_total(self) -> None:
         """Read the minutes of the running cycle from the unit into the status.
 
-        It blocks, so call it from a G-code handler or a timer, never from a response handler.
+        It blocks, so call it from a G-code handler, a timer or an async callback, never from a
+        response handler.
         The unit clears the value when the cycle ends, so a read with nothing running gives 0 and
         the status shows no total. A unit that does not answer leaves no total: after a retarget
         the last value would be the old cycle's."""
@@ -666,22 +682,13 @@ class Ace2kDryer:
         if self.cycling is not False:
             self._read_total()
 
-    def _arm_total(self, _eventtime: float) -> None:
-        """On the reactor: arm the read of the total, which a report handler may not do itself."""
-        if self.total_query is None:
-            return
-        if self.total_timer is None:
-            self.total_timer = self.reactor.register_timer(self._refresh_total)
-        self.reactor.update_timer(self.total_timer, self.reactor.monotonic() + READY_SEED_S)
-
-    def _refresh_total(self, _eventtime: float) -> float:
-        """The timer that reads the total once a report has entered a cycle.
+    def _refresh_total(self, _eventtime: float) -> None:
+        """On the reactor: read the total once a report has entered a cycle.
 
         A start of this host has already read it; a report that leaves the cycle clears it, so a
         value still here is this cycle's."""
         if self.fields["duration"] is None:
             self._read_total()
-        return self.reactor.NEVER
 
     def _refresh_gain(self, eventtime: float) -> float:
         """The timer that reads the rate again once a cycle has ended.
@@ -695,37 +702,43 @@ class Ace2kDryer:
         self.gain_reread = False
         return self.reactor.NEVER
 
-    def _gain_line(self) -> str | None:
-        """Return the rate line of the dryer log, or None when the firmware has no rate."""
+    def _gain_line(self, read: bool) -> str | None:
+        """Return the rate line of the dryer log, or None when the firmware has no rate.
+
+        ``read`` is False when the unit did not answer the read just made."""
+        if not read:
+            return "heater rate: unknown (the unit did not answer)"
         f = self.fields
         source, gain = f["gain_source"], f["gain"]
-        if source == "stored":
-            return f"heater rate: {gain} m°C/s per % (stored)"
-        if source == "learned":
-            return f"heater rate: {gain} m°C/s per % (learned this cycle, not stored yet)"
-        if source == "learning":
-            return "heater rate: learning"
-        if source == "none":
-            return "heater rate: none stored; the next cycle learns it"
         if source is None:
             return None
-        return f"heater rate: {gain} m°C/s per % (source {source})"
+        lines = {
+            "stored": f"heater rate: {gain} m°C/s per % (stored)",
+            "learned": f"heater rate: {gain} m°C/s per % (learned this cycle, not stored yet)",
+            "learning": "heater rate: learning",
+            "none": "heater rate: none stored; the next cycle learns it",
+        }
+        return lines.get(str(source), f"heater rate: {gain} m°C/s per % (source {source})")
 
     # --- reports and events (the serial thread) -------------------------------------------
+
+    def _follow_cycle(self, cycling: bool) -> None:
+        """Keep the total of the cycle in step with the report.
+
+        The total means something only while a cycle runs. Only a change of the report moves it:
+        a report that leaves the cycle clears it, as the unit clears its own, and one that enters
+        a cycle has it read. A report sent before a start and handled after its answer changes
+        nothing, so it does not erase the total that the start has just read."""
+        if self.cycling and not cycling:
+            self.fields["duration"] = None
+        elif self.cycling is False and cycling:
+            self.reactor.register_async_callback(self._refresh_total)
+        self.cycling = cycling
 
     def _handle_state(self, params: Params) -> None:
         state = STATE_NAMES.get(params["state"], params["state"])
         running = state != "idle"
-        # The total means something only while a cycle runs. Only a change of the report moves
-        # it: a report that leaves the cycle clears it, as the unit clears its own, and one that
-        # enters a cycle has it read. A report sent before a start and handled after its answer
-        # changes nothing, so it does not erase the total that the start has just read.
-        cycling = state in ACTIVE
-        if self.cycling and not cycling:
-            self.fields["duration"] = None
-        elif self.cycling is False and cycling:
-            self.reactor.register_async_callback(self._arm_total)
-        self.cycling = cycling
+        self._follow_cycle(state in ACTIVE)
         notices = notices_of(params["notices"])
         unstored = "log_unstored" in notices
         if unstored and not self.log_unstored:
@@ -892,8 +905,6 @@ class Ace2kDryer:
             self.unit.say(line)
         if event["kind"] in GAIN_EVENTS and self.gain_query is not None:
             # a handler of the serial thread never asks; the read runs from a timer
-            if self.gain_timer is None:
-                self.gain_timer = self.reactor.register_timer(self._refresh_gain)
             self.gain_reread = False
             self.reactor.update_timer(self.gain_timer, self.reactor.monotonic() + READY_SEED_S)
         self.printer.send_event("ace2k:dryer", dict(event, unit=self.unit.name))
@@ -902,6 +913,16 @@ class Ace2kDryer:
 
     def status(self) -> dict[str, object]:
         return dict(self.fields)
+
+    @staticmethod
+    def _time_left(f: Fields) -> str:
+        """The ", 1 h 20 min left of 4 h" part of the dryer line, or "" when nothing runs."""
+        if f["remaining"] is None or f["state"] not in ACTIVE:
+            return ""
+        text = f", {format_minutes(f['remaining'])} left"
+        if f["duration"]:
+            text += f" of {format_minutes(f['duration'])}"
+        return text
 
     def _dryer_line(self) -> str:
         f = self.fields
@@ -915,10 +936,7 @@ class Ace2kDryer:
                 line += f" {f['target']} °C"
             if f["drive"] is not None:
                 line += f" (drive {f['drive']:.1f} °C, duty {f['duty']} %)"
-            if f["remaining"] is not None and f["state"] in ACTIVE:
-                line += f", {format_minutes(f['remaining'])} left"
-                if f["duration"]:
-                    line += f" of {format_minutes(f['duration'])}"
+            line += self._time_left(f)
             if f["fault"] is not None:
                 line += f"; fault {f['fault']}"
         if f["notices"]:
@@ -1089,7 +1107,7 @@ class Ace2kDryer:
 
     def cmd_ACEK_DRY_FORGET(self, gcmd: GCodeCommand) -> None:
         self._require_dryer(gcmd)
-        if FORGET_FMT not in self.requests:
+        if self.gain_query is None:
             raise gcmd.error(FORGET_OLD_FIRMWARE)
         try:
             self._request("forget", FORGET_FMT)
@@ -1097,10 +1115,16 @@ class Ace2kDryer:
             raise gcmd.error(str(e)) from None
         except DryerRefused as e:
             # the unit refuses the forget as busy only while a cycle is starting or heating
-            text = FORGET_BUSY_TEXT if e.code == 1 else REFUSAL_TEXT.get(e.code, f"reason {e.code}")
+            text = (
+                FORGET_BUSY_TEXT
+                if e.reason == "busy"
+                else REFUSAL_TEXT.get(e.code, f"reason {e.code}")
+            )
             raise gcmd.error(f"ace2k: dryer forget refused: {text}") from None
         gcmd.respond_info("ace2k: dryer rate forgotten; the next cycle learns it again")
-        self._read_gain()
+        if not self._read_gain():
+            # the forget was accepted, so the old rate is gone: it is unknown, not still stored
+            self.fields.update({"gain": None, "gain_source": None})
 
     cmd_ACEK_FAN_help = "Both fans by hand: ON=0|1 [SECONDS=<1-600>]; refused while drying"
 
@@ -1223,9 +1247,7 @@ class Ace2kDryer:
             f" {c['heat_s'] / 3600.0:.1f} h of heating, {energy_wh:.0f} Wh at"
             f" {self.heater_watts:g} W"
         ]
-        gain_line = self._gain_line()
-        if not gain_read:
-            gain_line = "heater rate: unknown (the unit did not answer)"
+        gain_line = self._gain_line(gain_read)
         if gain_line is not None:
             lines.append(gain_line)
         if not stable:

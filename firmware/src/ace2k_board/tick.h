@@ -8,8 +8,8 @@
 #include <stdint.h>
 
 #define ACE2K_TICK_PERIOD_MS 10U
-/* led, linkproof, sensors, env, lane, mains, health, feed, rfid, heat: 10 in the fullest image,
- * two to spare. Heat's one callback runs airflow, heat and the dryer in order. */
+/* led, linkproof, sensors, env, lane, mains, health, feed, rfid, heat, link quiet: 11 in the
+ * fullest image, one to spare. Heat's one callback runs airflow, heat and the dryer in order. */
 #define ACE2K_TICK_SLOTS 12
 
 typedef void (*ace2k_tick_fn)(void *ctx, uint32_t now_ms);

@@ -30,6 +30,7 @@ try:
         BASE_FMT_FORWARD,
         CLEAR_FMT,
         EVENT_FMT,
+        FEED_QUERY_FMT,
         FF_FMT,
         FF_QUERY_FMT,
         FF_STATE_FMT,
@@ -97,6 +98,7 @@ except ImportError:  # the host tests import by bare name, with klippy/extras on
         BASE_FMT_FORWARD,
         CLEAR_FMT,
         EVENT_FMT,
+        FEED_QUERY_FMT,
         FF_FMT,
         FF_QUERY_FMT,
         FF_STATE_FMT,
@@ -447,18 +449,23 @@ class FeedConnect(FeedBase):
         self.has_free_rollback = self._has_constant(FREE_ROLLBACK_CONSTANT)
         self.has_following_refusal = self._has_constant(FOLLOWING_REFUSAL_CONSTANT)
         ticks = self.mcu.seconds_to_clock(self.report_period_ms / 1000.0)
-        self.mcu.add_config_cmd(f"ace2k_feed_query rest_ticks={ticks}", is_init=True)
+        self.mcu.add_config_cmd(FEED_QUERY_FMT.replace("%u", str(ticks)), is_init=True)
         self._subscribe(self._handle_state, STATE_FMT)
         self._subscribe(self._handle_event, EVENT_FMT)
-        # The commands that the feed sends, built once with the queries and the subscriptions.
+        self._build_commands()
+        if self.has_ff:
+            # The counters report at the rate of the state report, on their own phase in the unit.
+            self.mcu.add_config_cmd(FF_QUERY_FMT.replace("%u", str(ticks)), is_init=True)
+            self.ff_period_s = self.report_period_ms / 1000.0
+            self._subscribe(self._handle_ff_state, self.ff_state_fmt)
+
+    def _build_commands(self) -> None:
+        """Build the commands that the feed sends, once, with the queries and the subscriptions."""
+        self.state_query_cmd = self.mcu.lookup_command(FEED_QUERY_FMT)
         self.stop_cmd = self.mcu.lookup_command(STOP_FMT)
         self.clear_cmd = self.mcu.lookup_command(CLEAR_FMT)
         self.scale_cmd = self.mcu.lookup_command(SCALE_FMT)
         self.load_set_cmd = self.mcu.lookup_command(LOAD_SET_FMT)
-        if self.has_ff:
-            # The counters report at the rate of the state report, on their own phase in the unit.
-            self.mcu.add_config_cmd(f"ace2k_feed_ff_query rest_ticks={ticks}", is_init=True)
-            self._subscribe(self._handle_ff_state, self.ff_state_fmt)
 
     def _build_thresholds(self, burst_mm: float) -> None:
         """Send the thresholds of the supervisors (see Ace2k.add_key_cmd).

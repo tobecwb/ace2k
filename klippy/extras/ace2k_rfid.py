@@ -77,6 +77,7 @@ try:
     )
     from .ace2k_link import (
         LANES,
+        SLOW_REPORT_S,
         NoAnswerError,
         ask,
         check_lane,
@@ -99,6 +100,7 @@ except ImportError:  # the host tests put klippy/extras on the path and import b
     )
     from ace2k_link import (  # type: ignore[import-not-found, no-redef]
         LANES,
+        SLOW_REPORT_S,
         NoAnswerError,
         ask,
         check_lane,
@@ -203,7 +205,8 @@ STATE_FMT = "ace2k_rfid_state state=%*s field=%c"
 TAG_FMT = "ace2k_rfid_tag lane=%c session=%c uid=%*s atqa=%hu sak=%c"
 DATA_FMT = "ace2k_rfid_data lane=%c session=%c block=%c status=%c data=%*s"
 EVENT_FMT = "ace2k_rfid_event lane=%c kind=%c session=%c"
-REPORT_S = 1.0
+REPORT_S = SLOW_REPORT_S  # the state report: no move waits on it
+REPORT_QUERY = "ace2k_rfid_query rest_ticks=%u"
 READY_SEED_S = 0.1  # delay for the lane queries after klippy:ready (they block; handlers must not)
 STEP_TIMEOUT_S = 0.5
 PROBE_TIMEOUT_S = 5.0
@@ -284,6 +287,7 @@ class Ace2kRfid:
         order = config.get("rfid_mifare_order", ", ".join(registry.DEFAULT_MIFARE_ORDER))
         self.mifare_order = [n.strip() for n in order.split(",") if n.strip()]
         self.present = False
+        self.report_cmd: Command | None = None  # the state report's query, built at connect
         self.formats: list[TagFormat] = []
         # The tag status of each lane, as get_status passes it to Klipper.
         self.lanes: list[LaneStatus] = [
@@ -353,6 +357,7 @@ class Ace2kRfid:
     # --- configuration -------------------------------------------------------------------
 
     def _build_config(self) -> None:
+        self.report_cmd = None
         verdict, detail = probe_format(self.mcu, READ_FMT)
         if verdict == "differs" and probe_format(self.mcu, READ_FMT_UNKEYED)[0] == "ok":
             # An image before the seq: a read with motion that Klipper sends again may search twice.
@@ -382,7 +387,8 @@ class Ace2kRfid:
         except ValueError as e:
             raise self.printer.config_error(f"{self.section}: {e}") from None
         ticks = self.mcu.seconds_to_clock(REPORT_S)
-        self.mcu.add_config_cmd(f"ace2k_rfid_query rest_ticks={ticks}", is_init=True)
+        self.mcu.add_config_cmd(REPORT_QUERY.replace("%u", str(ticks)), is_init=True)
+        self.report_cmd = self.mcu.lookup_command(REPORT_QUERY)
         if self.mcu.try_lookup_command(SEARCH_FMT) is not None:
             # An image that takes its keys as init commands gets, at every connect, the reach from
             # the key or the default of the unit. Any other image gets it only if the key is set,
@@ -419,6 +425,11 @@ class Ace2kRfid:
         self.forget_cmd = self.mcu.lookup_command(FORGET_FMT)
         self.read_query = self.mcu.lookup_query_command(self.read_fmt, READ_RESP)
         self.lane_query = self.mcu.lookup_query_command(LANE_QUERY, LANE_STATE)
+
+    def resend_reports(self) -> None:
+        """Ask again for the state report, at its period. Without the reader binding: nothing."""
+        if self.report_cmd is not None:
+            self.report_cmd.send([self.mcu.seconds_to_clock(REPORT_S)])
 
     def _on_connect(self) -> None:
         """Build the list of brands from the [ace2k_tag] sections that Klipper loaded."""
@@ -1066,7 +1077,7 @@ class Ace2kRfid:
     def _report_move(self, gcmd: GCodeCommand, lane: int, event: Event) -> None:
         """Report the end of a MOVE=1 read.
 
-        Ask the unit for the state of the lane as it holds it now, because the 1 Hz report may lag.
+        Ask the unit for the state of the lane as it holds it now, because the report may lag.
         If the load did not end as loaded, say how it ended. An error kind is reported as an error.
         """
         try:

@@ -98,15 +98,19 @@ void ace2k_dryer_log_fault(struct ace2k_dryer *self, uint8_t reason,
 /* dryer_gain.c: the heater's rate, learned per unit (dryer.h, "The heater's rate"). */
 void ace2k_dryer_gain_init(struct ace2k_dryer *self);  /* from ace2k_dryer_init */
 void ace2k_dryer_gain_begin(struct ace2k_dryer *self); /* at the entry into HEATING */
-/* The rate the response rule judges with; 0 while it learns. */
-uint8_t ace2k_dryer_gain_rate(const struct ace2k_dryer *self);
-/* One window of the response rule while learning: its rise and the duty that drove it. */
+/* One full window of the response rule: the rate to judge it with, or 0 while the unit learns
+ * (the window then feeds the learning). since_ms is the time in HEATING. */
+uint8_t ace2k_dryer_gain_window(struct ace2k_dryer *self, int32_t rise_mc, int32_t duty_pct_s,
+                                uint32_t since_ms);
+/* One window of the learning (from gain_window): its rise and the duty that drove it. */
 void ace2k_dryer_gain_learn(struct ace2k_dryer *self, int32_t rise_mc, int32_t duty_pct_s);
-/* The end of learning, at GAIN_LEARN into HEATING: the rate becomes the learned one. */
+/* The end of learning (from gain_window), at GAIN_LEARN into HEATING: the learned rate. */
 void ace2k_dryer_gain_finish(struct ace2k_dryer *self);
 /* Every HEATING tick, after the protections passed: the clean-cycle rule and the store. */
 void ace2k_dryer_gain_track(struct ace2k_dryer *self, const struct ace2k_dryer_inputs *in,
                             uint32_t now_ms);
+/* The page took the log at this generation: a candidate written by then is stored. */
+void ace2k_dryer_gain_stored(struct ace2k_dryer *self, uint32_t generation);
 /* A fault drops a candidate not yet on the page; a stored rate stays. */
 void ace2k_dryer_gain_fault(struct ace2k_dryer *self);
 

@@ -14,14 +14,13 @@ from test_ace2k_extras import (
     FakeCommandError,
     FakeGcmd,
     FakeReactor,
-    armed_timer,
     fire_ready,
     make,
     make_units,
 )
 
 if TYPE_CHECKING:
-    from typing import Any
+    from typing import Any, Callable
 
     from ace2k import Ace2k
     from ace2k_dryer import Ace2kDryer
@@ -124,9 +123,9 @@ def test_a_release_dictionary_starts_the_two_reports() -> None:
     module, printer, mcu, dryer = build(known=RELEASE)
     assert dryer.airflow_present and dryer.dryer_present
     init = [c for c, is_init in mcu.config_cmds if is_init]
-    assert "ace2k_airflow_query rest_ticks=120000000" in init
+    assert "ace2k_airflow_query rest_ticks=600000000" in init
     # always sent: the unit holds its events until this query
-    assert "ace2k_dryer_query rest_ticks=120000000" in init
+    assert "ace2k_dryer_query rest_ticks=600000000" in init
     assert not any(c.startswith("ace2k_heat_") for c in init)
     assert {"ace2k_airflow_state", "ace2k_dryer_state", "ace2k_dryer_event"} <= set(
         mcu.subscriptions
@@ -148,8 +147,8 @@ def test_an_image_without_the_dryer_keeps_fans_and_flaps_and_refuses_ace_dry(
     gcode(printer, "ACEK_FLAP", WHICH="rear", OPEN=1)
     assert sent_to(mcu, "ace2k_flap_pulse") == [[1, 1]]
     init = [c for c, is_init in mcu.config_cmds if is_init]
-    assert "ace2k_airflow_query rest_ticks=120000000" in init
-    assert "ace2k_dryer_query rest_ticks=120000000" not in init
+    assert "ace2k_airflow_query rest_ticks=600000000" in init
+    assert "ace2k_dryer_query rest_ticks=600000000" not in init
 
 
 def test_a_firmware_without_the_heat_disables_every_gcode_here(
@@ -731,7 +730,7 @@ def test_a_gap_within_a_connection_asks_the_resend_at_once_and_once() -> None:
     assert _queries(mcu) == []
     _event(mcu, 7)  # 6 lost
     _event(mcu, 8)  # the same gap: not asked again
-    ticks = mcu.seconds_to_clock(1.0)
+    ticks = mcu.seconds_to_clock(5.0)
     assert _queries(mcu) == [[ticks]]
     for seq in (6, 7, 8):  # the resend the query asked for
         _event(mcu, seq)
@@ -1164,7 +1163,19 @@ def test_status_carries_gain_and_source() -> None:
     assert (dryer.status()["gain"], dryer.status()["gain_source"]) == (0, "none")
 
 
-@pytest.mark.parametrize("kind", [0, 1, 2, 13])  # done, stopped, fault, stopped_link
+def test_a_forget_whose_rate_read_gets_no_answer_shows_the_rate_unknown() -> None:
+    responses = gain_responses(80, 3, ace2k_dryer_log_query=[EMPTY_LOG])
+    module, printer, mcu, dryer = build(known=WITH_GAIN, responses=responses)
+    printer.handlers["klippy:ready"]()
+    (seed,) = [t for t in printer.reactor.timers if t[0] == dryer._seed_log]
+    seed[0](seed[1])
+    assert (dryer.status()["gain"], dryer.status()["gain_source"]) == (80, "stored")
+    mcu.responses["ace2k_dryer_gain_query"] = printer_error()
+    gcode(printer, "ACEK_DRY_FORGET")  # accepted; the read after it gets no answer
+    assert (dryer.status()["gain"], dryer.status()["gain_source"]) == (None, None)
+
+
+@pytest.mark.parametrize("kind", [0, 1, 2])  # done, stopped, fault
 def test_gain_is_refreshed_after_a_done_event(kind: int) -> None:
     responses = gain_responses(0, 1)
     module, printer, mcu, dryer = build(known=WITH_GAIN, responses=responses)
@@ -1285,11 +1296,17 @@ def _report(mcu: FakeMcu, state: int, remaining: int = 0) -> None:
     )
 
 
-def _run_total_timer(printer: FakePrinter, dryer: Ace2kDryer) -> None:
-    """Run the armed read of the total, and keep its next wake time as the reactor does."""
-    cb, waketime = armed_timer(printer, dryer._refresh_total)
-    printer.reactor.update_timer(dryer.total_timer, cb(waketime))
-    assert not [t for t in printer.reactor.armed() if t[0] == dryer._refresh_total]
+def _hold_async(printer: FakePrinter) -> list[Callable[[float], object]]:
+    """Keep the reactor's async callbacks unrun, as a handler of the serial thread sees them."""
+    held: list[Callable[[float], object]] = []
+    printer.reactor.register_async_callback = lambda cb, waketime=None: held.append(cb)  # type: ignore[method-assign]
+    return held
+
+
+def _run_held(held: list[Callable[[float], object]]) -> None:
+    """Run the callbacks that the reactor has picked up."""
+    while held:
+        held.pop(0)(0.0)
 
 
 def test_the_total_query_is_probed_and_built() -> None:
@@ -1312,7 +1329,6 @@ def test_an_image_without_the_total_shows_the_remaining_time_alone() -> None:
     _report(mcu, 1, 90)
     _report(mcu, 2, 80)
     assert sent_to(mcu, "ace2k_dryer_total_query") == []
-    assert not [t for t in printer.reactor.armed() if t[0] == dryer._refresh_total]
     assert dryer.status()["duration"] is None
     assert dryer_line(printer).endswith("1 h 20 min left")
 
@@ -1322,7 +1338,6 @@ def test_the_connect_reads_the_total_of_a_running_cycle() -> None:
         known=WITH_TOTAL, responses=total_responses(240, ace2k_dryer_log_query=[EMPTY_LOG])
     )
     _report(mcu, 2, 90)  # the first report since the connect: a cycle already running
-    assert not [t for t in printer.reactor.armed() if t[0] == dryer._refresh_total]
     fire_ready(printer)
     assert sent_to(mcu, "ace2k_dryer_total_query") == [[]]
     assert dryer.status()["duration"] == 240
@@ -1351,15 +1366,15 @@ def test_a_cycle_the_unit_starts_on_its_own_reads_the_total_from_a_timer() -> No
     """The humidity mode, the print mode or another host module: no ACEK_DRY on this host."""
     module, printer, mcu, dryer = build(known=WITH_TOTAL, responses=total_responses(120))
     _connected(mcu, 0)
+    held = _hold_async(printer)
     _report(mcu, 1, 120)
     # the report handler runs on the serial thread: it never asks
     assert sent_to(mcu, "ace2k_dryer_total_query") == []
-    _run_total_timer(printer, dryer)
+    _run_held(held)
     assert sent_to(mcu, "ace2k_dryer_total_query") == [[]]
     assert dryer.status()["duration"] == 120
     _report(mcu, 2, 119)  # heating: still the same cycle, no second read
     assert dryer.status()["duration"] == 120
-    assert not [t for t in printer.reactor.armed() if t[0] == dryer._refresh_total]
 
 
 def test_ace_dry_takes_the_total_from_the_unit_not_from_its_argument() -> None:
@@ -1399,8 +1414,9 @@ def test_a_late_idle_report_does_not_erase_the_total_just_read() -> None:
     assert dryer.status()["duration"] == 90
     _report(mcu, 0)  # a report sent before the start, handled after its answer
     assert dryer.status()["duration"] == 90
+    held = _hold_async(printer)
     _report(mcu, 1, 90)
-    _run_total_timer(printer, dryer)  # the start has read it: the timer does not ask again
+    _run_held(held)  # the start has read it: the callback does not ask again
     _report(mcu, 2, 89)
     assert dryer.status()["duration"] == 90
     assert sent_to(mcu, "ace2k_dryer_total_query") == [[]]
@@ -1414,6 +1430,7 @@ def test_leaving_the_cycle_clears_the_total(after: int) -> None:
     _report(mcu, 2, 50)
     _report(mcu, after)
     assert dryer.status()["duration"] is None
+    _hold_async(printer)  # the read of a new cycle waits for the reactor, and is not run here
     _report(mcu, 2, 50)  # a late heating report after the end does not bring it back
     assert dryer.status()["duration"] is None
 
@@ -1435,9 +1452,10 @@ def test_an_unanswered_total_read_is_a_warning_and_shows_no_total(
     responses = total_responses(ace2k_dryer_total_query=printer_error())
     module, printer, mcu, dryer = build(known=WITH_TOTAL, responses=responses)
     _connected(mcu, 0)
+    held = _hold_async(printer)
     with caplog.at_level("WARNING", logger="root"):
         _report(mcu, 1, 30)
-        _run_total_timer(printer, dryer)
+        _run_held(held)
     assert "dryer total query failed" in caplog.text
     assert dryer.status()["duration"] is None
     assert dryer_line(printer).endswith(", 30 min left")
@@ -1464,8 +1482,9 @@ def test_ace_status_prints_the_remaining_time_left_of_the_total(
 ) -> None:
     module, printer, mcu, dryer = build(known=WITH_TOTAL, responses=total_responses(total))
     _connected(mcu, 0)
+    held = _hold_async(printer)
     _report(mcu, 1, remaining)
-    _run_total_timer(printer, dryer)
+    _run_held(held)
     _report(mcu, 2, remaining)
     assert module.get_status(0.0)["dryer"]["duration"] == total
     assert dryer_line(printer).endswith(tail)
@@ -1480,3 +1499,20 @@ def test_an_unanswered_read_after_a_retarget_shows_no_total_not_the_old_one() ->
     mcu.responses["ace2k_dryer_total_query"] = printer_error()
     gcode(printer, "ACEK_DRY", TEMP=55, DURATION="4h")
     assert dryer.status()["duration"] is None
+
+
+def test_resend_reports_asks_the_airflow_and_dryer_reports_at_their_period() -> None:
+    module, printer, mcu, dryer = build()
+    mcu.commands.clear()
+    dryer.resend_reports()
+    assert mcu.commands == [
+        ("ace2k_airflow_query rest_ticks=%u", [600000000]),
+        ("ace2k_dryer_query rest_ticks=%u", [600000000]),
+    ]
+
+
+def test_resend_reports_asks_only_the_airflow_of_an_image_without_the_dryer() -> None:
+    module, printer, mcu, dryer = build(known=NO_DRYER)
+    mcu.commands.clear()
+    dryer.resend_reports()
+    assert mcu.commands == [("ace2k_airflow_query rest_ticks=%u", [600000000])]  # no dryer query

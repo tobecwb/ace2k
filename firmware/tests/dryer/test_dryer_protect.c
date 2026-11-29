@@ -9,7 +9,7 @@
 
 /* The firmware never includes a test header, so the fit's ceiling is copied into dryer.h by
  * hand; a re-fit that moves it fails this build until the copy follows. */
-_Static_assert(ACE2K_DRYER_RISE_MAX_MC_S_PER_PCT == THERMAL_RISE_MAX_MC_S_PER_PCT,
+_Static_assert(ACE2K_DRYER_GAIN_FLOOR_MC_S_PER_PCT == THERMAL_RISE_MAX_MC_S_PER_PCT,
                "dryer.h's rise ceiling is tools/thermal_fit.py's (tests/thermal_params.h)");
 
 // NOLINTNEXTLINE(readability-identifier-naming)

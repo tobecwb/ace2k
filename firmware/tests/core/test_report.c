@@ -113,13 +113,26 @@ TEST(queries_from_different_ticks_of_one_grid_cell_land_on_their_phases)
     /* the grid, not the query's tick, for every later period too */
     ASSERT_EQ(a.next_ms, 2150);
     ASSERT_EQ(b.next_ms, 2100);
-    /* a period shorter than a grid cell may set a deadline in the past; the first due call
-     * advances it whole periods ahead, onto the grid */
-    struct ace2k_report c;
-    ace2k_report_set(&c, 50, 190, 0);
-    ASSERT_EQ(c.next_ms, 150);
-    ASSERT_TRUE(ace2k_report_due(&c, 190));
-    ASSERT_EQ(c.next_ms, 200);
+}
+
+/* A period under one grid cell, from a faulty host, is raised to the cell: a report on every tick
+ * would fill the link.  0 still stops the reports, and the floor itself is kept. */
+TEST(a_period_under_the_grid_cell_is_raised_to_it)
+{
+    struct ace2k_report r;
+    ace2k_report_set(&r, 1, 190, 0);
+    ASSERT_EQ(r.rest_ms, ACE2K_REPORT_REST_MIN_MS);
+    ASSERT_EQ(r.next_ms, 200); /* one cell after the cell 190 lies in: in the future */
+    ASSERT_TRUE(!ace2k_report_due(&r, 199));
+    ASSERT_TRUE(ace2k_report_due(&r, 200));
+    ASSERT_TRUE(!ace2k_report_due(&r, 290)); /* not before the next cell */
+    ASSERT_TRUE(ace2k_report_due(&r, 300));
+    ace2k_report_set(&r, ACE2K_REPORT_REST_MIN_MS - 1U, 100, 0);
+    ASSERT_EQ(r.rest_ms, ACE2K_REPORT_REST_MIN_MS);
+    ace2k_report_set(&r, ACE2K_REPORT_REST_MIN_MS, 100, 0);
+    ASSERT_EQ(r.rest_ms, ACE2K_REPORT_REST_MIN_MS);
+    ace2k_report_set(&r, 0, 100, 0);
+    ASSERT_EQ(r.rest_ms, 0);
 }
 
 /* A fake send: refuses or accepts as told, counts its calls, and records the flag as it stood

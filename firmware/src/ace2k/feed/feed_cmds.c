@@ -609,26 +609,44 @@ void ace2k_feed_cmd_unload_set(uint32_t *args)
 DECL_COMMAND(ace2k_feed_cmd_unload_set, "ace2k_feed_unload_set clear_um=%u");
 
 // The lane's base rate for the feed-forward, signed: + feeds toward the head, and - takes a long
-// retraction back.  The host sends it while the lane follows.  clear=1 also drops what the lane
-// owes.  The rate is taken only in the follow.  Anywhere else it is ignored silently, because a
-// base sent as the follow ends is a race, not a bug.  A lane out of range, a clear other than
-// 0 or 1, or a rate that the core refuses (beyond the lane's top speed either way) is a bug in the
-// host.
+// retraction back.  The host sends it while the lane follows, again at every change of the rate.
+// clear=1 also drops what the lane owes.  The rate is taken only in the follow.  Anywhere else it
+// is ignored silently, because a base sent as the follow ends is a race, not a bug.
+// A base the unit cannot take is ignored too, and counted: a lane out of range, a clear other than
+// 0 or 1, or a rate that the core refuses (beyond the lane's top speed either way).  The lane keeps
+// its last base until the next one.  A shutdown here would end a print for one damaged frame, and
+// the base is sent again at the next change anyway.  ace2k_feed_base_rejected_query reads the
+// count, so a host that really sends a wrong base still shows.  Task context, as the query: no
+// mask.
+static uint32_t ace2k_feed_base_rejected;
+
 // cppcheck-suppress constParameterPointer
 void ace2k_feed_cmd_base(uint32_t *args)
 {
     ensure_ready();
-    uint8_t lane = ACE2K_ARG_LANE(args[0], "ace2k_feed_base: lane out of range");
-    bool clear = ACE2K_ARG_FLAG(args[2], "ace2k_feed_base: clear out of bounds");
+    if (args[0] >= ACE2K_LANE_COUNT || args[2] > 1U) {
+        ace2k_feed_base_rejected++;
+        return;
+    }
+    uint8_t lane = (uint8_t)args[0];
+    bool clear = args[2] != 0U;
     irqstatus_t flag = irq_save();
     int rc = ace2k_feed_base_set(&ace2k_feed_instance, lane, (int32_t)args[1], clear);
     irq_restore(flag);
     // -ACE2K_EREFUSED: a lane not in the follow, ignored by design (above)
     if (rc == -ACE2K_EINVAL) {
-        shutdown("ace2k_feed_base: rate out of bounds");
+        ace2k_feed_base_rejected++;
     }
 }
 DECL_COMMAND(ace2k_feed_cmd_base, "ace2k_feed_base lane=%c rate_um_s=%i clear=%c");
+
+// The bases ignored since boot (ace2k_feed_cmd_base, above).  It wraps at 2^32.
+void ace2k_feed_cmd_base_rejected_query(uint32_t *args)
+{
+    (void)args;
+    sendf("ace2k_feed_base_rejected_state count=%u", ace2k_feed_base_rejected);
+}
+DECL_COMMAND(ace2k_feed_cmd_base_rejected_query, "ace2k_feed_base_rejected_query");
 
 // The lane's grip.  Its next automatic load pulls grip_um alone, and ends loaded.  0 clears the
 // grip.  A lane out of range, or a grip outside its bounds, is a bug in the host.

@@ -12,23 +12,24 @@
 // host bug, and it takes the Klipper way out (a shutdown).
 #include "dryer/dryer_cmds.h"
 #include "dryer/dryer_auto.h"
-#include "heat/airflow_cmds.h"   // ace2k_airflow_binding
-#include "core/backoff.h"        // ace2k_backoff, the store's back-off
-#include "core/config_cmds.h"    // ace2k_config_binding, ace2k_config_binding_store
-#include "env/env_cmds.h"        // ace2k_env_binding
-#include "core/health.h"         // ACE2K_RESET_POWER_ON
-#include "heat/heat_cmds.h"      // ace2k_heat_binding, ace2k_heat_binding_world, the after hook
-#include "core/report_cmds.h"    // ace2k_report_query
-#include "lane/sensors.h"        // ACE2K_SENSORS_STATE_INSERT_SHIFT
-#include "ace2k_board/args.h"    // ACE2K_ARG_U8, ACE2K_ARG_U8_MAX
-#include "ace2k_board/tx.h"      // ACE2K_SENDF
-#include "ace2k_board/serial.h"  // ace2k_link_ok
-#include "ace2k_board/sysinfo.h" // ace2k_sysinfo_reset_cause
-#include "ace2k_board/tick.h"    // ace2k_tick_now_ms
-#include "board/irq.h"           // irq_save, irq_restore
-#include "board/misc.h"          // timer_from_us
-#include "command.h"             // DECL_COMMAND, DECL_CONSTANT, sendf, shutdown
-#include "sched.h"               // DECL_INIT, DECL_TASK, DECL_SHUTDOWN, sched_wake_task
+#include "heat/airflow_cmds.h"    // ace2k_airflow_binding
+#include "core/backoff.h"         // ace2k_backoff, the store's back-off
+#include "core/config_cmds.h"     // ace2k_config_binding, ace2k_config_binding_store
+#include "env/env_cmds.h"         // ace2k_env_binding
+#include "core/health.h"          // ACE2K_RESET_POWER_ON
+#include "heat/heat_cmds.h"       // ace2k_heat_binding, ace2k_heat_binding_world, the after hook
+#include "core/link_quiet_cmds.h" // ace2k_link_quiet_binding_register
+#include "core/report_cmds.h"     // ace2k_report_query
+#include "lane/sensors.h"         // ACE2K_SENSORS_STATE_INSERT_SHIFT
+#include "ace2k_board/args.h"     // ACE2K_ARG_U8, ACE2K_ARG_U8_MAX
+#include "ace2k_board/tx.h"       // ACE2K_SENDF
+#include "ace2k_board/serial.h"   // ace2k_link_ok
+#include "ace2k_board/sysinfo.h"  // ace2k_sysinfo_reset_cause
+#include "ace2k_board/tick.h"     // ace2k_tick_now_ms
+#include "board/irq.h"            // irq_save, irq_restore
+#include "board/misc.h"           // timer_from_us
+#include "command.h"              // DECL_COMMAND, DECL_CONSTANT, sendf, shutdown
+#include "sched.h"                // DECL_INIT, DECL_TASK, DECL_SHUTDOWN, sched_wake_task
 
 #define ACE2K_DRYER_EVENT_FMT              "ace2k_dryer_event kind=%c arg=%c seq=%c"
 #define ACE2K_DRYER_LOG_FMT                "ace2k_dryer_log index=%c a=%u b=%u c=%u d=%u e=%u f=%u"
@@ -378,6 +379,8 @@ void ace2k_dryer_cmd_query(uint32_t *args)
     ace2k_dryer_report_due = false; // a held report is dropped; the next one is on the new grid
     ace2k_dryer_subscribed = true;
     ace2k_dryer_resend_due = true; // a new host, or a gap: send everything unacknowledged again
+    // A link loss stops the report, not the subscription: the events keep their own resend.
+    ace2k_link_quiet_binding_register(&ace2k_dryer_report, &ace2k_dryer_report_due);
     irq_restore(flag);
 }
 DECL_COMMAND(ace2k_dryer_cmd_query, "ace2k_dryer_query rest_ticks=%u");
@@ -436,8 +439,8 @@ void ace2k_dryer_cmd_log_query(uint32_t *args)
 }
 DECL_COMMAND(ace2k_dryer_cmd_log_query, "ace2k_dryer_log_query index=%c");
 
-// The host's query of the heater's rate: the rate in use and its source (dryer.h). The source is
-// 0 none, 1 learning, 2 learned this cycle, 3 stored. The read runs with the tick masked.
+// The host's query of the heater's rate: the rate in use and its source (enum
+// ace2k_dryer_gain_source). The read runs with the tick masked.
 void ace2k_dryer_cmd_gain_query(uint32_t *args)
 {
     (void)args;
@@ -466,16 +469,17 @@ DECL_COMMAND(ace2k_dryer_cmd_gain_forget, "ace2k_dryer_gain_forget");
 
 // The minutes the running cycle was asked for, 0 when none runs. A query of its own rather than a
 // field of ace2k_dryer_state: a state frame with one more field would make every older host refuse
-// the connect (probe_format answers "differs"), while an image without this command simply leaves
-// an older host asking nothing. The factory firmware reports the same number as `duration` in its
-// status; ace2k had dropped it (docs/protocol.md, "The dryer").
+// the connect (probe_format answers "differs"). A host facing an image without this command finds
+// none in the dictionary and asks nothing. The factory firmware reports the same number as
+// `duration` in its status (docs/protocol.md, "The dryer").
 void ace2k_dryer_cmd_total_query(uint32_t *args)
 {
     (void)args;
     ensure_ready();
     irqstatus_t flag = irq_save();
-    uint16_t total = ace2k_dryer_instance.total_min;
+    struct ace2k_dryer_status st;
+    ace2k_dryer_status(&ace2k_dryer_instance, &st, ace2k_tick_now_ms());
     irq_restore(flag);
-    sendf("ace2k_dryer_total total_min=%hu", total);
+    sendf("ace2k_dryer_total total_min=%hu", st.total_min);
 }
 DECL_COMMAND(ace2k_dryer_cmd_total_query, "ace2k_dryer_total_query");

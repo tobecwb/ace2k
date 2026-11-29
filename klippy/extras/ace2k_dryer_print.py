@@ -24,7 +24,7 @@ a stop waits for its answer does nothing.
 The mode needs ``[virtual_sdcard]``, which provides ``print_stats``.
 
 The mode module (``ace2k_dryer_mode.py``) owns the watcher and drives ``poll`` from the unit's
-1 Hz report, and gives it the dryer's events.
+report (every REPORT_S), and gives it the dryer's events.
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ try:
         MODE_NAMES,  # noqa: F401 — re-exported
         DryerRefused,
     )
+    from .ace2k_link import SLOW_REPORT_S
 except ImportError:  # the host tests import by bare name, with klippy/extras on the path
     from ace2k_dryer import (  # type: ignore[import-not-found, no-redef]
         ACTIVE,
@@ -46,6 +47,7 @@ except ImportError:  # the host tests import by bare name, with klippy/extras on
         MODE_NAMES,  # noqa: F401 — re-exported
         DryerRefused,
     )
+    from ace2k_link import SLOW_REPORT_S  # type: ignore[import-not-found, no-redef]
 
 if TYPE_CHECKING:
     from .ace2k_dryer_mode import Ace2kDryerMode
@@ -53,9 +55,13 @@ if TYPE_CHECKING:
 PRINT_MODE = MODE_CODES["print"]
 CYCLE_MINUTES = 1440
 HOLD_S = 1800
-SETTLE_S = 5.0  # after a start, the time that its first state report may take
+# The dryer's and the modes' reports both come every SLOW_REPORT_S.
+# After a start, the time that its first state report may take: one report plus its phase.
+SETTLE_S = SLOW_REPORT_S + 1.0
 STOP_RETRY_S = 5.0  # between two tries to stop a bound cycle with no print
-RETARGET_S = 1.0  # a retarget is believed when two polls this far apart both show it
+# A retarget is believed when two polls this far apart both show it. Polls come every 5 s, so the
+# rule is met on the third poll, about 10 s after the first: two polls 5 s apart do not reach 6 s.
+RETARGET_S = SLOW_REPORT_S + 1.0
 ON_STATES = ("printing", "paused")
 # The events that end its cycle and block further starts until the print ends.
 BLOCKING = ("stopped", "stopped_link", "fault")

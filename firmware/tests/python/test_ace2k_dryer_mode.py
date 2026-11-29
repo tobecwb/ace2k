@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import ace2k_dryer
+import ace2k_dryer_mode
 import ace2k_feed_proto
 import pytest
 from test_ace2k_dryer import DRYER_RESPONSES, NO_DRYER, RELEASE, build, gcode, sent_to
@@ -120,7 +121,7 @@ def test_the_interface_raises_for_a_bad_name_and_the_gate() -> None:
 def test_the_connect_sends_only_the_report_query() -> None:
     _module, _printer, mcu, _dryer = modes({"dry_humidity_limit": 35, "dry_max_failures": 6})
     init = [c for c, is_init in mcu.config_cmds if is_init and "_auto_" in c]
-    assert init == ["ace2k_dryer_auto_query rest_ticks=120000000"]
+    assert init == ["ace2k_dryer_auto_query rest_ticks=600000000"]
     assert not any(
         c.startswith("ace2k_dryer_auto_") for c, is_init in mcu.config_cmds if not is_init
     )
@@ -339,9 +340,10 @@ def test_a_new_material_reaches_the_unit_within_five_seconds() -> None:
     mcu.subscriptions[STATE](auto_frame(profile_c=65))  # the unit has ABS's already
     assert sent_to(mcu, "ace2k_dryer_auto_profile") == []
     module.lanes[1]["insert"] = True  # PLA enters
-    module.dryer_mode._on_report(4.9)
+    poll = ace2k_dryer_mode.PROFILE_POLL_S
+    module.dryer_mode._on_report(poll - 0.1)
     assert sent_to(mcu, "ace2k_dryer_auto_profile") == []
-    module.dryer_mode._on_report(5.0)
+    module.dryer_mode._on_report(poll)
     assert sent_to(mcu, "ace2k_dryer_auto_profile") == [[45, 360]]
 
 
@@ -544,7 +546,7 @@ def test_stop_bound_on_an_image_without_it_is_the_plain_stop() -> None:
 
 
 def test_the_interface_version_is_27() -> None:
-    assert ace2k_feed_proto.API_VERSION == 29
+    assert ace2k_feed_proto.API_VERSION == 30
 
 
 MODE_KEYS = [
@@ -570,3 +572,18 @@ def test_the_mode_keys_are_the_same_before_and_after_a_report() -> None:
     status = module.dryer_mode.status()
     assert list(status) == MODE_KEYS
     assert status["mode"] == 7  # a mode this host does not know stays its code
+
+
+def test_resend_reports_asks_the_modes_report_at_its_period() -> None:
+    module, printer, mcu, dryer = build(known=MODES | RELEASE, responses=RESPONSES)
+    mode = printer.objects["ace2k_dryer_mode"]
+    mcu.commands.clear()
+    mode.resend_reports()
+    assert mcu.commands == [("ace2k_dryer_auto_query rest_ticks=%u", [600000000])]
+
+
+def test_resend_reports_asks_nothing_of_an_image_without_the_modes() -> None:
+    module, printer, mcu, dryer = build(known=RELEASE, responses=RESPONSES)
+    mcu.commands.clear()
+    printer.objects["ace2k_dryer_mode"].resend_reports()
+    assert mcu.commands == []

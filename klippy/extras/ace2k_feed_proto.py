@@ -92,6 +92,7 @@ FF_FMT = "ace2k_feed_ff_set chunk_um=%u pulse_um_s=%u"
 FF_STATE_FMT = "ace2k_feed_ff_state doses=%*s back=%*s taut=%*s full=%*s epoch=%*s"
 FF_STATE_FMT_FORWARD = "ace2k_feed_ff_state doses=%*s taut=%*s full=%*s epoch=%*s"
 FF_QUERY_FMT = "ace2k_feed_ff_query rest_ticks=%u"
+FEED_QUERY_FMT = "ace2k_feed_query rest_ticks=%u"
 SNAG_FMT = "ace2k_feed_snag_set fwd_um=%u lag_um=%u duty_pct=%c back_um=%u rest_ms=%u free_um=%u"
 START_FMT = "ace2k_feed_start lane=%c mode=%c length_um=%u speed_um_s=%u seq=%c free_tip=%c"
 START_RESP = "ace2k_feed_start_response lane=%c accepted=%c reason=%c"
@@ -131,7 +132,7 @@ BASE_FMT_FORWARD = "ace2k_feed_base lane=%c rate_um_s=%u clear=%c"
 REVERSE_CONSTANT = "ACE2K_FEED_FF_REVERSE"
 # The version of the host interface below. It goes up on any change a caller must check for,
 # including a new call or a new mode. docs/protocol.md, "Host interface", lists each version.
-API_VERSION = 29
+API_VERSION = 30
 
 
 class Move:

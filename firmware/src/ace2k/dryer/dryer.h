@@ -81,16 +81,13 @@
  * +3.8 °C after 50 %. That is 15 % of the full ceiling over 15 s at 50 % (25.5 °C). A weight of
  * 25 % covers it with margin. It still catches a blocked duct within a minute on the simulator,
  * although a blocked duct also looks like a rise after the duty fell. */
-#define ACE2K_DRYER_RISE_LAG_S            15U
-#define ACE2K_DRYER_RISE_LAG_WEIGHT_PCT   25 /* initial value; re-tune on the bench */
-#define ACE2K_DRYER_RISE_SLOTS            (ACE2K_DRYER_RISE_WINDOW_S + ACE2K_DRYER_RISE_LAG_S + 1U)
-#define ACE2K_DRYER_RISE_SAMPLE_MS        1000U
-#define ACE2K_DRYER_RISE_MAX_MC_S_PER_PCT 35 /* from tools/thermal_fit.py; re-tune on the bench */
-#define ACE2K_DRYER_RISE_MARGIN_PCT                                                                \
-    100 /* the ceiling above already carries the fit's 1.5x; re-tune on the bench */
-#define ACE2K_DRYER_RISE_FLOOR_MC  2000   /* initial value; re-tune on the bench */
-#define ACE2K_DRYER_SIDES_APART_MC 15000  /* initial value */
-#define ACE2K_DRYER_SIDES_MS       60000U /* initial value; re-tune on the bench */
+#define ACE2K_DRYER_RISE_LAG_S          15U
+#define ACE2K_DRYER_RISE_LAG_WEIGHT_PCT 25 /* initial value; re-tune on the bench */
+#define ACE2K_DRYER_RISE_SLOTS          (ACE2K_DRYER_RISE_WINDOW_S + ACE2K_DRYER_RISE_LAG_S + 1U)
+#define ACE2K_DRYER_RISE_SAMPLE_MS      1000U
+#define ACE2K_DRYER_RISE_FLOOR_MC       2000   /* initial value; re-tune on the bench */
+#define ACE2K_DRYER_SIDES_APART_MC      15000  /* initial value */
+#define ACE2K_DRYER_SIDES_MS            60000U /* initial value; re-tune on the bench */
 /* The heater's rate, learned per unit (dryer_gain.c). Until a rate is stored, the response rule
  * only measures over the first GAIN_LEARN of HEATING, then judges with the measured rate, bounded
  * by the floor and the maximum of dryer_log.h. A clean cycle stores it on the page. */
@@ -103,8 +100,8 @@
 /* A clean cycle: from the first reach of the drive target on, the sides were never further apart
  * than this. The warm-up before that reach does not count. */
 #define ACE2K_DRYER_GAIN_SIDES_MC (ACE2K_DRYER_SIDES_APART_MC / 2)
-_Static_assert(ACE2K_DRYER_GAIN_FLOOR_MC_S_PER_PCT == ACE2K_DRYER_RISE_MAX_MC_S_PER_PCT,
-               "a learned rate never sets the response ceiling below today's");
+_Static_assert(ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT <= UINT8_MAX,
+               "a heater rate is stored in one byte of the config page");
 /* The chamber ceiling. The chamber faults at 10 °C over its base for 30 s (dryer_internal.h), or
  * at once at 80 °C (docs/rules.md). Initial values. The AHT20 is rated to 85 °C. */
 #define ACE2K_DRYER_CHAMBER_OVER_MC    10000
@@ -303,18 +300,18 @@ enum ace2k_dryer_gain_source {
     ACE2K_DRYER_GAIN_NONE = 0,     /* no rate yet */
     ACE2K_DRYER_GAIN_LEARNING = 1, /* the first GAIN_LEARN of HEATING, nothing stored */
     ACE2K_DRYER_GAIN_LEARNED = 2,  /* learned this cycle, not stored */
-    ACE2K_DRYER_GAIN_STORED = 3,   /* the rate on the page */
+    ACE2K_DRYER_GAIN_STORED = 3,   /* the rate in the log: on the page, or about to be */
 };
 
 /* The heater's rate (dryer_gain.c). begin resets it at every entry into HEATING, except the
  * candidate still waiting for the page. */
 struct ace2k_dryer_gain {
-    uint8_t rate;   /* m°C/s per %, in use for the current or last cycle; 0 = none */
-    uint8_t source; /* enum ace2k_dryer_gain_source */
-    uint16_t best;  /* the largest ratio with the margin so far, saturating */
-    bool counted;   /* a window counted while learning */
-    bool capped;    /* the learned ratio reached the maximum: never stored */
-    bool reached;   /* HEATING reached the drive target */
+    uint8_t rate_mc_s_per_pct; /* in use for the current or last cycle; 0 = none; the maximum
+                                  after learning means capped: never stored */
+    uint8_t source;            /* enum ace2k_dryer_gain_source */
+    uint16_t
+        best_mc_s_per_pct; /* the largest ratio with the margin so far; 0 = no window counted */
+    bool reached;          /* HEATING reached the drive target */
     uint32_t reached_ms;
     bool sides_ok; /* the sides never apart by more than GAIN_SIDES_MC since the first reach */
     bool pending;  /* written into the log, not yet on the page */
@@ -521,6 +518,7 @@ struct ace2k_dryer_status {
     uint8_t fans_read;
     uint16_t events_lost; /* events dropped on a full ring since the boot, saturating */
     uint8_t oldest;       /* ace2k_dryer_event_oldest() */
+    uint16_t total_min;   /* minutes the cycle was asked for, 0 when none runs; not on the wire */
 };
 /* flaps: bits 0–1 bottom, bits 2–3 rear (enum ace2k_flap_pos). */
 void ace2k_dryer_status(const struct ace2k_dryer *self, struct ace2k_dryer_status *out,

@@ -100,7 +100,7 @@ static unsigned nine_starts_never_fault(double heater_gain)
             ASSERT_EQ(rig_start(&r, targets[t], CYCLE_MIN), ACE2K_DRYER_OK);
             ASSERT_TRUE(!run_cycle((CYCLE_MIN + 1U) * RIG_MIN_MS));
             uint8_t stored = r.log.gain_mc_s_per_pct;
-            uint8_t learned = r.dryer.gain.rate;
+            uint8_t learned = r.dryer.gain.rate_mc_s_per_pct;
             ASSERT_TRUE(stored == 0U || stored == learned);
             ASSERT_TRUE(learned <= ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT);
             if (stored != 0U) {
@@ -194,7 +194,7 @@ TEST(a_clean_cycle_at_127_v_stores_the_floor)
     ASSERT_TRUE(!run_cycle((CYCLE_MIN + 1U) * RIG_MIN_MS));
     ASSERT_EQ(r.dryer.fault, ACE2K_DRYER_FAULT_NONE);
     printf("  127 V, 45 C from 25 C: stored %u, best %u\n", r.log.gain_mc_s_per_pct,
-           r.dryer.gain.best);
+           r.dryer.gain.best_mc_s_per_pct);
     ASSERT_EQ(r.log.gain_mc_s_per_pct, ACE2K_DRYER_GAIN_FLOOR_MC_S_PER_PCT);
     ASSERT_TRUE(!r.dryer.gain.pending); /* the rig stored the page once the gate went idle */
     ASSERT_EQ(source(), ACE2K_DRYER_GAIN_STORED);
@@ -211,7 +211,7 @@ TEST(a_blocked_first_cycle_stores_a_bounded_rate_that_sides_still_catches)
     ASSERT_EQ(rig_start(&r, 45U, CYCLE_MIN), ACE2K_DRYER_OK);
     (void)run_cycle((CYCLE_MIN + 1U) * RIG_MIN_MS);
     uint8_t stored = r.log.gain_mc_s_per_pct;
-    uint8_t learned = r.dryer.gain.rate;
+    uint8_t learned = r.dryer.gain.rate_mc_s_per_pct;
     printf("  blocked 45/25 first cycle: fault %u, learned %u, sides_ok %d, stored %u\n",
            r.dryer.fault, learned, (int)r.dryer.gain.sides_ok, stored);
     ASSERT_TRUE(stored <= ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT);
@@ -258,13 +258,14 @@ TEST(a_capped_rate_is_used_and_never_stored)
     cold_with(25000, 0U, 5.0);
     ASSERT_EQ(rig_start(&r, 55U, CYCLE_MIN), ACE2K_DRYER_OK);
     ASSERT_EQ(fault_after(ACE2K_DRYER_GAIN_LEARN_MS + 2000U), UINT32_MAX);
-    printf("  gain 5.0, 55 C from 25 C: best %u, rate %u, capped %d\n", r.dryer.gain.best, rate(),
-           (int)r.dryer.gain.capped);
+    printf("  gain 5.0, 55 C from 25 C: best %u, rate %u, capped %d\n",
+           r.dryer.gain.best_mc_s_per_pct, rate(),
+           (int)(r.dryer.gain.rate_mc_s_per_pct == ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT));
     ASSERT_EQ(source(), ACE2K_DRYER_GAIN_LEARNED);
-    ASSERT_TRUE(r.dryer.gain.counted);
-    ASSERT_TRUE(r.dryer.gain.best >= ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT);
+    ASSERT_TRUE(r.dryer.gain.best_mc_s_per_pct != 0U);
+    ASSERT_TRUE(r.dryer.gain.best_mc_s_per_pct >= ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT);
     ASSERT_EQ(rate(), ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT);
-    ASSERT_TRUE(r.dryer.gain.capped);
+    ASSERT_EQ(r.dryer.gain.rate_mc_s_per_pct, ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT);
     (void)run_cycle((CYCLE_MIN + 1U) * RIG_MIN_MS);
     ASSERT_EQ(r.log.gain_mc_s_per_pct, 0U);
 }
@@ -277,13 +278,13 @@ TEST(a_window_without_duty_does_not_count)
     ace2k_dryer_gain_learn(&r.dryer, 0, 3000);
     ace2k_dryer_gain_finish(&r.dryer);
     ASSERT_EQ(rate(), ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT); /* no window counted: the maximum */
-    ASSERT_TRUE(r.dryer.gain.capped);
+    ASSERT_EQ(r.dryer.gain.rate_mc_s_per_pct, ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT);
     ace2k_dryer_gain_begin(&r.dryer);
     ace2k_dryer_gain_learn(&r.dryer, 50000, ACE2K_DRYER_GAIN_MIN_DUTY_PCT_S - 1);
     ace2k_dryer_gain_learn(&r.dryer, 10001, ACE2K_DRYER_GAIN_MIN_DUTY_PCT_S);
     ace2k_dryer_gain_finish(&r.dryer);
     ASSERT_EQ(rate(), 51U); /* 10001 × 150 / 30000, rounded up */
-    ASSERT_TRUE(!r.dryer.gain.capped);
+    ASSERT_TRUE(r.dryer.gain.rate_mc_s_per_pct != ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT);
     /* On the rig: outlets held above the drive target, so the controller fires nothing. */
     cold_with(25000, 0U, 1.0);
     ASSERT_EQ(rig_start(&r, 45U, CYCLE_MIN), ACE2K_DRYER_OK);
@@ -293,8 +294,31 @@ TEST(a_window_without_duty_does_not_count)
     r.ovr_left_mc = 60000;
     r.ovr_right_mc = 60000;
     ASSERT_EQ(fault_after(ACE2K_DRYER_GAIN_LEARN_MS + 2000U), UINT32_MAX);
-    ASSERT_TRUE(!r.dryer.gain.counted);
+    ASSERT_EQ(r.dryer.gain.best_mc_s_per_pct, 0U);
     ASSERT_EQ(rate(), ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT);
+}
+
+/* Between the old maximum (105) and the new one: a rate is used as learned and is not capped, so
+ * a clean cycle stores it. Only the maximum itself is capped. The duty is 3000 %·s, and the rate is
+ * rise × 150 / (duty × 100). */
+TEST(a_rate_between_105_and_the_maximum_is_not_capped)
+{
+    const int32_t duty = 3000;
+    const uint8_t rates[] = { 106U, 120U, ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT - 1U };
+    cold_with(25000, 0U, 1.0);
+    for (unsigned i = 0; i < sizeof rates; i++) {
+        ace2k_dryer_gain_begin(&r.dryer);
+        ace2k_dryer_gain_learn(&r.dryer, (int32_t)rates[i] * duty * 100 / 150, duty);
+        ace2k_dryer_gain_finish(&r.dryer);
+        ASSERT_EQ(rate(), rates[i]);
+        ASSERT_TRUE(r.dryer.gain.rate_mc_s_per_pct != ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT);
+    }
+    ace2k_dryer_gain_begin(&r.dryer);
+    ace2k_dryer_gain_learn(&r.dryer, (int32_t)ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT * duty * 100 / 150,
+                           duty);
+    ace2k_dryer_gain_finish(&r.dryer);
+    ASSERT_EQ(rate(), ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT);
+    ASSERT_EQ(r.dryer.gain.rate_mc_s_per_pct, ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT);
 }
 
 /* Nothing stored: a rise that no duty drove is not judged while the rate is learned, and faults
@@ -315,7 +339,7 @@ TEST(a_rise_with_no_duty_faults_when_learning_ends)
     ASSERT_EQ(r.dryer.fault, ACE2K_DRYER_FAULT_RESPONSE);
     ASSERT_TRUE(at >= ACE2K_DRYER_GAIN_LEARN_MS);
     ASSERT_TRUE(at <= ACE2K_DRYER_GAIN_LEARN_MS + 1100U);
-    ASSERT_TRUE(!r.dryer.gain.counted);
+    ASSERT_EQ(r.dryer.gain.best_mc_s_per_pct, 0U);
 }
 
 TEST(a_fault_keeps_the_stored_rate)
@@ -450,6 +474,16 @@ TEST(the_forget_clears_the_rate_and_the_candidate)
     ASSERT_EQ(r.log.gain_mc_s_per_pct, 0U);
 }
 
+TEST(a_forget_with_no_rate_writes_nothing)
+{
+    cold_with(25000, 0U, 1.0);
+    ace2k_dryer_gain_init(&r.dryer);
+    uint32_t gen = ace2k_dryer_log_generation(&r.dryer);
+    ASSERT_EQ(ace2k_dryer_gain_forget(&r.dryer), ACE2K_DRYER_OK);
+    ASSERT_EQ(ace2k_dryer_log_generation(&r.dryer), gen);
+    ASSERT_EQ(source(), ACE2K_DRYER_GAIN_NONE);
+}
+
 TEST(a_stop_while_learning_stores_nothing)
 {
     cold_with(25000, 0U, 1.0);
@@ -494,7 +528,7 @@ TEST(a_stored_rate_is_never_overwritten)
     ASSERT_EQ(r.log.gain_mc_s_per_pct, 50U);
     ASSERT_EQ(source(), ACE2K_DRYER_GAIN_STORED);
     ASSERT_EQ(rate(), 50U);
-    ASSERT_TRUE(!r.dryer.gain.counted); /* it never learned */
+    ASSERT_EQ(r.dryer.gain.best_mc_s_per_pct, 0U); /* it never learned */
 }
 
 /* The page's store settles the candidate: an older generation leaves it waiting. */

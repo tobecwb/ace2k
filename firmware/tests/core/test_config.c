@@ -572,8 +572,9 @@ TEST(a_page_without_the_gain_mark_reads_none)
 
 TEST(a_gain_outside_the_band_reads_none)
 {
-    const uint8_t rate[] = { 0U, 34U, 106U, 255U, 35U, 105U };
-    const uint8_t want[] = { 0U, 0U, 0U, 0U, 35U, 105U };
+    const uint8_t max = ACE2K_DRYER_GAIN_MAX_MC_S_PER_PCT;
+    const uint8_t rate[] = { 0U, 34U, (uint8_t)(max + 1U), 255U, 35U, 105U, max };
+    const uint8_t want[] = { 0U, 0U, 0U, 0U, 35U, 105U, max };
     for (size_t i = 0; i < sizeof rate; i++) {
         struct ace2k_config_record in = sample_record();
         struct ace2k_config_record out;

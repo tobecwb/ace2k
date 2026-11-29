@@ -116,6 +116,14 @@ struct ace2k_lane_result {
     uint32_t duration_ms;
 };
 
+#define ACE2K_LANE_POLARITY_EVIDENCE_COUNTS 8 /* ≈ 10 mm at the default scale */
+
+enum ace2k_lane_polarity {
+    ACE2K_LANE_POLARITY_UNKNOWN = 0,
+    ACE2K_LANE_POLARITY_NORMAL = 1,   /* the encoder counts + toward the printer */
+    ACE2K_LANE_POLARITY_REVERSED = 2, /* it counts −; the lane negates each delta */
+};
+
 struct ace2k_lane_move {
     bool active;
     bool reverse;
@@ -128,6 +136,7 @@ struct ace2k_lane_move {
     uint32_t target_counts; /* encoder counts to travel along the command */
     uint32_t fg_start;      /* the raw tach at the start, for motor_um and the speed loop */
     int32_t enc_start;      /* the encoder count at the start, for the position stop */
+    int32_t raw;            /* raw encoder counts since the start, while the polarity is unknown */
     uint32_t t_start_ms;
     uint32_t deadline_ms;
     uint32_t fg_seen; /* the raw tach when it last changed */
@@ -142,7 +151,9 @@ struct ace2k_lane_move {
 
 struct ace2k_lane_counters {
     int32_t encoder_count;
+    int32_t polarity_evidence; /* signed counts along the commanded direction, while unknown */
     uint16_t encoder_last_raw;
+    uint8_t polarity; /* enum ace2k_lane_polarity */
     uint32_t fg_raw;
     uint32_t fg_base;
     volatile uint32_t fg; /* fg_raw − fg_base, published by the tick as one value */
@@ -166,6 +177,8 @@ struct ace2k_lane {
     void *ctx;
     struct ace2k_lane_counters lane[ACE2K_LANE_COUNT];
     volatile uint8_t reset_pending; /* bit per lane: set by ace2k_lane_reset, cleared by the tick */
+    /* bit per lane: set by the tick or a forget, taken by the task */
+    volatile uint8_t polarity_changed;
     bool primed;
 };
 
@@ -240,6 +253,21 @@ uint32_t ace2k_lane_um_to_counts(const struct ace2k_lane *self, uint8_t lane, ui
  * changed, while the lane moves, or for ACE2K_LANE_ALL while any lane moves.  The counters are the
  * move's odometers.  The caller masks interrupts. */
 int ace2k_lane_reset(struct ace2k_lane *self, uint8_t lane);
+
+/* The lane's encoder polarity, an enum ace2k_lane_polarity.  UNKNOWN for a lane out of range. */
+uint8_t ace2k_lane_polarity(const struct ace2k_lane *self, uint8_t lane);
+
+/* Returns the bit mask of the lanes whose polarity changed since the last call, and clears it.  The
+ * tick sets a bit when a lane decides, a forget sets it.  The caller masks interrupts. */
+uint8_t ace2k_lane_polarity_take_changed(struct ace2k_lane *self);
+
+/* Forgets the lane's polarity: UNKNOWN, no evidence, and the changed bit set, also when it was
+ * already unknown.  It returns -ACE2K_EINVAL for a lane ≥ 4, and -ACE2K_EREFUSED, with nothing
+ * changed, while the lane moves.  The caller masks interrupts. */
+int ace2k_lane_polarity_forget(struct ace2k_lane *self, uint8_t lane);
+
+/* Sets the lane's polarity with no evidence and no changed bit.  For the tests. */
+void ace2k_lane_polarity_assume(struct ace2k_lane *self, uint8_t lane, uint8_t polarity);
 
 /* Lands now a reset still pending for the lane.  The count is zeroed and the base of the tach
  * moves, as the tick would do at its next pass.  Every base taken after this call belongs to the
