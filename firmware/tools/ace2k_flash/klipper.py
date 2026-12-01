@@ -37,6 +37,9 @@ PIECE_TIMEOUT_S = 0.3  # the same for a piece of the dictionary, once the image 
 # The command that resets an idle unit into the bootloader's recovery, and its answer
 BOOTLOADER_ENTER = "ace2k_bootloader_enter"
 BOOTLOADER_ENTER_RESPONSE = "ace2k_bootloader_enter_response accepted=%c"
+UID_QUERY = "ace2k_uid_query"
+UID_RESPONSE = "ace2k_uid_response uid=%*s"
+UID_BYTES = 12  # the MCU's device id, 96 bits
 # The 7-bit groups of Klipper's variable-length encoding (VLQ), from the highest, as
 # (shift, low, high).  A value outside [low, high) needs the group at that shift.  This is the
 # same rule as the encoder in msgproto.
@@ -287,6 +290,18 @@ class KlipperUnit:
             return None
         return self.ask(klipper_vlq(ids[0]), ids[1], again=again)
 
+    def uid(self, dictionary: Json) -> str | None:
+        """Ask ace2k_uid_query.  Return the unit's device id as 24 lower-case hex digits.
+
+        It returns None when the image lacks the call, does not answer, or answers another
+        length.
+        """
+        params = self.call(dictionary, UID_QUERY, UID_RESPONSE)
+        if not params:
+            return None
+        raw = bytes(params[1 : 1 + params[0]])
+        return raw.hex() if len(raw) == UID_BYTES else None
+
     def bootloader_enter(self, dictionary: Json) -> bool | None:
         """Send ace2k_bootloader_enter.  Return whether the image accepted it.
 
@@ -325,7 +340,7 @@ class KlipperUnit:
 
 def enter_recovery(
     link: LinkProto, clock: ClockProto, confirm: Callable[[str], None], port: str
-) -> None:
+) -> str | None:
     """Send an ace2k unit with no Klipper connected into the bootloader's recovery over link.
 
     It reads the dictionary, as Klipper does when it connects.  When nothing answers, or the
@@ -335,6 +350,8 @@ def enter_recovery(
     it sends ace2k_bootloader_enter.  A veto (a lane moves, or the heater or the fans are busy)
     is a refusal with nothing changed.  It returns None both when the unit accepted and when no
     answer came (then the unit may or may not reset): the caller looks for recovery either way.
+    It returns the unit's device id, read before the command, or None when the image did not
+    give it.
     """
     unit = KlipperUnit(link, clock)
     dictionary = unit.dictionary(clock.now() + ENTER_DICTIONARY_S) or {}
@@ -345,6 +362,7 @@ def enter_recovery(
             "(an image older than ace2k_bootloader_enter).  Check the port, the cable and the "
             "unit's power; nothing changed."
         )
+    uid = unit.uid(dictionary)  # before the command: the unit that is asked
     config = dictionary.get("config", {})  # an image's version, as the build embeds it
     confirm(str(config.get("ACE2K_VERSION") or dictionary.get("version", "?")))
     if unit.bootloader_enter(dictionary) is False:
@@ -353,3 +371,4 @@ def enter_recovery(
             "the fans are busy.  Wait until it is idle, then run this again; nothing changed.",
             unchanged=True,
         )
+    return uid

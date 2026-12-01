@@ -295,7 +295,7 @@ def test_the_proof_follows_the_units_sequence_after_a_refusal(tmp_path: Path) ->
     )
     unit.mcu_seq = 5  # the image already spoke to someone: the first block is refused
     assert run(host, args(image, tmp_path, port=host.port)) == fl.EXIT_UNVERIFIED
-    assert unit.proven and unit.asked[-2:] == [77, 78]
+    assert unit.proven and unit.asked[-3:] == [77, 78, 81]  # version, proof, then the unit's id
 
 
 def test_an_image_that_does_not_store_its_proof_is_a_failure(tmp_path: Path) -> None:
@@ -1360,6 +1360,7 @@ def test_an_update_the_unit_does_not_take_fails_and_says_rerun(
     assert host.running and unit.state == "recovery"
 
 
+BOOT_BAUD_HINT = " (if this unit's bootloader runs at another baud, give it with --boot-baud)."
 FOUND_FACTORY = (
     ": nothing was written.  The unit runs the factory firmware, which Klipper does not "
     "connect to: run the tool again, and it identifies the factory firmware and writes the image."
@@ -1368,7 +1369,10 @@ FOUND_FACTORY = (
 
 @pytest.mark.parametrize(
     ("after", "found"),
-    [("off", "nothing." + RESET_NOTE_TEXT), ("factory", "the factory firmware" + FOUND_FACTORY)],
+    [
+        ("off", "nothing at 230400 or 1000000 baud" + BOOT_BAUD_HINT + RESET_NOTE_TEXT),
+        ("factory", "the factory firmware" + FOUND_FACTORY),
+    ],
 )
 def test_no_recovery_after_the_restore_is_a_failure(tmp_path: Path, after: str, found: str) -> None:
     # Klipper left ready, so the restore seemed to work, but the unit is not in recovery

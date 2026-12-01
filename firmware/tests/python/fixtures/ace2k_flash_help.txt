@@ -2,7 +2,7 @@ usage: ace2k_flash.py [-h] [--identify] [--port PORT] [--version VERSION]
                       [--moonraker MOONRAKER] [--klipper-stop KLIPPER_STOP]
                       [--klipper-start KLIPPER_START]
                       [--calibration-dir CALIBRATION_DIR] [--yes]
-                      [--config-follows]
+                      [--config-follows] [--boot-baud BAUD]
                       [image]
 
 ace2k_flash: flash an ACE 2 Pro with an ace2k image or the factory image.
@@ -29,6 +29,8 @@ options:
   --yes                 do not ask for confirmation
   --config-follows      the caller writes [ace2k] and starts Klipper after
                         this run (an installer)
+  --boot-baud BAUD      the baud of the unit's bootloader (default: try
+                        230400, then 1000000)
 
 Exit status:
   0  flashed and verified

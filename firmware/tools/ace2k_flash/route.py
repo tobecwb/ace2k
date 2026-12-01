@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from .base import REFUSAL_SETTLE_S, RESTORE_WAIT_S, UNKNOWN_SETTLE_S, FlasherBase, close_quietly
 from .host import RestoreRequest
 from .klipper import ACE2K_BAUD, BOOTLOADER_ENTER, enter_recovery
-from .wire import RefusedError, Seen, Unit, identify
+from .wire import RefusedError, Seen, Unit
 
 if TYPE_CHECKING:
     from .image import Image
@@ -48,7 +48,9 @@ class RecoveryRoute(FlasherBase):
         """
         link = self.d.open_link(port, ACE2K_BAUD)
         try:
-            enter_recovery(link, self.d.clock, lambda v: self._plan_by_cable(image, v), port)
+            self.expected_uid = enter_recovery(
+                link, self.d.clock, lambda v: self._plan_by_cable(image, v), port
+            )
         finally:
             close_quietly(link)
         self.d.clock.sleep(RESTORE_WAIT_S / 3)  # the reset comes 50 ms after the answer
@@ -150,11 +152,12 @@ class RecoveryRoute(FlasherBase):
 
     def _find_recovery(self, port: str) -> tuple[Unit, Seen]:
         """Open the port after the reset, and check that one unit answers, in recovery."""
-        unit = self._open_unit(port, reset=True)
-        seen = identify(unit)
+        unit, seen = self._identify_unit(port, reset=True)
         if seen is None:
             raise RefusedError(
-                f"Expected the bootloader's recovery on {port}, found nothing." + self._reset_note()
+                f"Expected the bootloader's recovery on {port}, found nothing at "
+                f"{self._boot_bauds_text()} baud (if this unit's bootloader runs at another "
+                "baud, give it with --boot-baud)." + self._reset_note()
             )
         if seen.kind != "recovery":  # the factory firmware, so the reset did not reach this unit
             raise RefusedError(

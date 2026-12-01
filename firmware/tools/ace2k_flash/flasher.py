@@ -76,9 +76,19 @@ from .wire import (
     SerialLink,
     Unit,
     UpdateError,
-    identify,
     update,
 )
+
+
+def _baud(text: str) -> int:
+    """A baud given on the command line: a whole number above 0."""
+    try:
+        baud = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a baud: {text!r}") from None
+    if baud <= 0:
+        raise argparse.ArgumentTypeError(f"not a baud: {text!r}")
+    return baud
 
 
 class Flasher(RecoveryRoute, Verify):
@@ -375,6 +385,7 @@ class Flasher(RecoveryRoute, Verify):
                 "ace2k runs under Klipper, but this tool does not know how to stop Klipper "
                 "here: pass --klipper-stop and --klipper-start; nothing changed"
             )
+        self.expected_uid = view.ace2k_uid
         checked = self._restore_choice()
         unchecked = "" if checked else ", unchecked: the command list could not be read"
         self._plan(
@@ -414,8 +425,7 @@ class Flasher(RecoveryRoute, Verify):
             ],
         )
         self._stop_klipper(port)
-        unit = self._open_unit(port)
-        seen = identify(unit)
+        unit, seen = self._identify_unit(port)
         if seen is None:
             raise NothingAnsweredError(
                 f"Nothing on {port} answered as the factory firmware or recovery.  If the "
@@ -430,8 +440,7 @@ class Flasher(RecoveryRoute, Verify):
         A unit that answers neither as the factory firmware nor as recovery may run ace2k with no
         Klipper connected.  Then it is sent into recovery over its cable.
         """
-        unit = self._open_unit(port)
-        seen = identify(unit)
+        unit, seen = self._identify_unit(port)
         if seen is None:
             close_quietly(unit.link)
             self.link = None
@@ -475,6 +484,7 @@ class Flasher(RecoveryRoute, Verify):
         target is the factory firmware or recovery.
         """
         self._still_alone()
+        self._check_unit_id(unit)
         if image.kind == "factory":
             self.restart_ok = False
         self.target = target
@@ -554,9 +564,15 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="the caller writes [ace2k] and starts Klipper after this run (an installer)",
     )
+    ap.add_argument(
+        "--boot-baud",
+        type=_baud,
+        metavar="BAUD",
+        help="the baud of the unit's bootloader (default: try 230400, then 1000000)",
+    )
     args = ap.parse_args(argv)
-    if args.identify and (args.image or not args.port):
-        ap.error("--identify takes --port and no image")
+    if args.identify and (args.image or not args.port or args.boot_baud):
+        ap.error("--identify takes --port, and no image or --boot-baud")
     if not args.identify and not args.image:
         ap.error("the following arguments are required: image")
     url = urllib.parse.urlsplit(args.moonraker)

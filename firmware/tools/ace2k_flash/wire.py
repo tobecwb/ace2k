@@ -44,7 +44,11 @@ if TYPE_CHECKING:
 
 
 # --- The original protocol (docs/protocol.md) -----------------------------------------------
-BAUD = 230400
+BAUD = 230400  # the factory firmware's, and the bootloader's on most units
+# The bootloader's baud on the units whose bootloader does not run at BAUD.  Both report the
+# same bootloader version, so the flasher tries BAUD first, then this one.
+BOOT_BAUD_FAST = 1_000_000
+BOOT_BAUDS = (BAUD, BOOT_BAUD_FAST)
 PREAMBLE = b"\xff\xaa"
 END = 0xFE
 MAX_PAYLOAD = 100  # the same limit that every tool of the original protocol keeps
@@ -425,12 +429,27 @@ def identify(unit: Unit) -> Seen | None:
     return None
 
 
+def uid_key(uid: str) -> str:
+    """Return read_uid's id as ace2k and Klipper print it: 24 lower-case hex digits.
+
+    read_uid prints the three 32-bit words, each most significant digit first.  ace2k sends the
+    12 bytes in the order they lie in the part, so each word comes out least significant byte
+    first.  The two forms name the same id.
+    """
+    return struct.pack("<3I", *(int(uid[i : i + 8], 16) for i in (0, 8, 16))).hex()
+
+
 def read_uid(unit: Unit) -> str:
     """Return the unit's id from DISCOVER, as 24 hex digits.
 
+    It asks up to DISCOVER_ROUNDS times, because a reply can be lost on the half-duplex link.
     No answer, or an answer that does not decode, is refused.
     """
-    frame = unit.ask(CMD_DISCOVER, timeout=IDENTIFY_TIMEOUT_S)
+    frame = None
+    for _ in range(DISCOVER_ROUNDS):
+        frame = unit.ask(CMD_DISCOVER, timeout=IDENTIFY_TIMEOUT_S)
+        if frame is not None:
+            break
     if frame is None:
         raise RefusedError("no answer to DISCOVER (the unit's id)")
     try:

@@ -100,7 +100,8 @@ known:
   Anycubic's cable. An adapter powered from USB does not need it.
 - The link is half duplex. The adapter must switch direction on its own (most USB-RS-485 adapters
   do). It must run at 250000 baud for ace2k, and at 230400 for the factory firmware and the
-  bootloader, which the flasher uses.
+  bootloader, which the flasher uses. On some units the bootloader runs at 1000000 baud, so the
+  adapter must run at that rate too.
 - In `serial:`, Klipper takes the adapter's own `/dev/serial/by-id/` path. When `ace2k_flash.pyz`
   cannot find the port, it lists only adapters of the kind in Anycubic's cable. With another
   adapter, give it `--port`, or put the path in Klipper's config first.

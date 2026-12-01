@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+Flasher changes only. The firmware image and the host are the same as v0.17.0.
+
+### Fixed
+
+- **The flasher finds a bootloader that runs at 1000000 baud.** Some units run their bootloader's
+  recovery at 1000000 baud instead of 230400, and both report the same bootloader version
+  `V1.0.2` (issue #25). `ace2k_flash` now looks for recovery at 230400 baud first, then at 1000000
+  baud. It writes the image at the baud recovery answered at, and it still identifies the factory
+  firmware at 230400. The new option `--boot-baud BAUD` makes it look for recovery at that baud
+  only. If recovery answers at 230400 baud instead, it stops before it writes anything.
+  `--identify` does not take `--boot-baud`.
+
+### Added
+
+- **The flasher checks the unit's device id.** Before the reset, it takes the id of the unit asked,
+  from Klipper or from ace2k over the cable. Before the write, the unit in recovery must have that
+  id, or nothing is written. After the write, the new firmware must answer with the id of the unit
+  written. The idea came from the report in issue #25.
+
 ## v0.17.0 — 2026-11-29
 
 This release fixes a dryer that stops with `fault (response)` on 230 V mains (issue #17) and a
