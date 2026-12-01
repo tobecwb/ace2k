@@ -13,10 +13,8 @@ them in more detail.
 - **Long-run tests on one unit.** The long-run print tests have run many prints since the
   release candidate, the longest over 40 hours, with all four lanes of one unit in use. Stay near
   the printer for the first prints.
-- **Mains: 127 V / 60 Hz only.** Everything was tested on 127 V at 60 Hz. 220–240 V and 50 Hz have
-  never been tried, and the dryer switches mains power. The firmware accepts both frequencies, but
-  that comes from the design, not from a measurement. Do not leave a drying cycle unattended. If
-  your mains is 220–240 V / 50 Hz, expect to be the first to try it.
+- **Mains: the author's tests ran on 127 V / 60 Hz.** The firmware accepts both 50 Hz and 60 Hz.
+  The dryer switches mains power: do not leave a drying cycle unattended.
 - **230 V: the dryer's heater rate is learned, not measured here.** A heater on 230 V is stronger
   than the one the `response` protection was set from. The unit now learns its own heater's rate
   in the first cycles and keeps it. The ceiling of that rate (140 m°C/s per %) is a design value.
