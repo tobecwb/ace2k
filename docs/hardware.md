@@ -63,7 +63,8 @@ The link is RS-485, half duplex. One differential pair is on the rear 6-pin port
 GND on pins 1–4). The 4-pin chain port carries the same pair passively, with no power.
 
 - **UART: UART4 on PC10 (TX) / PC11 (RX)**. The factory firmware and the bootloader use
-  230400 8N1. ace2k uses Klipper's default 250000.
+  230400 8N1. On some units the bootloader uses 1000000 8N1 instead, and reports the same version.
+  ace2k uses Klipper's default 250000.
 - **Transceiver driver-enable: PA11**, high to transmit. The receiver-enable is on the same pin,
   so the unit does not hear its own bytes (measured 2026-09-12). Because of that, the unit yields
   the line: it raises PA11 only after 100 µs of silence since the last received byte

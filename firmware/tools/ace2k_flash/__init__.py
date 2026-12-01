@@ -97,6 +97,7 @@ from .wire import (
     pb_uint,
     read_calibration,
     read_uid,
+    uid_key,
 )
 
 __all__ = [
@@ -168,4 +169,5 @@ __all__ = [
     "port_holders",
     "read_calibration",
     "read_uid",
+    "uid_key",
 ]

@@ -11,7 +11,16 @@ from typing import TYPE_CHECKING
 from . import host  # host.port_holders, looked up at the call: one place for the tests to patch
 from .host import klipper_view, same_device
 from .klipper import ACE2K_BAUD, KlipperUnit, has_call
-from .wire import EXIT_NO_ANSWER, EXIT_NO_BLINK, EXIT_OK, RefusedError, Unit, flash_leds, identify
+from .wire import (
+    BAUD,
+    EXIT_NO_ANSWER,
+    EXIT_NO_BLINK,
+    EXIT_OK,
+    RefusedError,
+    Unit,
+    flash_leds,
+    identify,
+)
 
 if TYPE_CHECKING:
     from .base import Deps
@@ -65,7 +74,8 @@ def _blink_ace2k(port: str, deps: Deps) -> int:
         dictionary = unit.dictionary(deps.clock.now() + IDENTIFY_ANSWER_S)
         if dictionary is None:
             deps.out(
-                f"Nothing answered on {port}: not the factory firmware, not recovery, not ace2k."
+                f"Nothing answered on {port}: not the factory firmware, not ace2k, and no "
+                f"recovery at {BAUD} baud."
             )
             return EXIT_NO_ANSWER
         problem = _identify_problem(unit, dictionary)

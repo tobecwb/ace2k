@@ -26,8 +26,11 @@ if TYPE_CHECKING:
 
     from ace2k_flash.wire import Json
 
-UID = (0x11111111, 0x22222222, 0x33333333)
-UID_TEXT = "111111112222222233333333"
+# Not symmetric: DISCOVER gives three 32-bit words, ace2k the 12 bytes in the order they lie in
+# the part (each word little-endian), so a byte-order mistake shows.
+UID = (0x11223344, 0x55667788, 0x99AABBCC)
+UID_TEXT = "112233445566778899AABBCC"  # DISCOVER's form, the calibration file's name
+UID_KEY = "4433221188776655ccbbaa99"  # ace2k's form, as ace2k_uid_query and Klipper report it
 PAIRS = [(600 + i, 1100 + i) if i in (0, 2, 4, 6) else (0, 0) for i in range(16)]
 # A valid vector table for the unit: the stack top at the end of SRAM, a Thumb entry in the slot
 VECTOR_TABLE = struct.pack("<II", 0x2000C000, 0x08008000 + 0x1001)
@@ -160,6 +163,13 @@ class SimUnit:
         # the bootloader answers GET_INFO as recovery while it copies the image (it speaks the
         # protocol during a commit); False: it is silent then
         self.recovery_while_committing = False
+        # the baud of the bootloader's UART: most units run it at the factory firmware's 230400,
+        # some at 1000000.  Frames at another baud are noise to it, and it does not answer them.
+        self.boot_baud = fl.BAUD
+        # the unit's device id, the same whatever runs (DISCOVER and ace2k_uid_query)
+        self.uid = UID
+        self.has_uid = True  # False: an ace2k image without ace2k_uid_query
+        self.uid_answer: bytes | None = None  # the raw id ace2k answers, when not self.uid's
         self.busy_until = None
         self.commit = None
         self.staged = bytearray()
@@ -212,6 +222,8 @@ class SimUnit:
         if self.state == "ace2k" and self.busy_until is None:
             self._klipper(data)
             return
+        if self.baud != self._original_baud():  # noise at the unit's baud: no frame is parsed
+            return
         for f in fl.parse_frames(bytearray(data)):
             self.received.append(f.cmd)
             if self.swallow:
@@ -244,6 +256,9 @@ class SimUnit:
             "ace2k_version_response version=%s": 300,
             "ace2k_linkproof_state_response proven=%c remaining_ms=%u": 301,
         }
+        if self.has_uid:
+            commands["ace2k_uid_query"] = 81
+            responses["ace2k_uid_response uid=%*s"] = 304
         if self.has_enter:
             commands["ace2k_bootloader_enter"] = 80
             responses["ace2k_bootloader_enter_response accepted=%c"] = 303
@@ -312,6 +327,9 @@ class SimUnit:
         elif msgid == 79 and self.has_identify:
             self.blinks += 1
             out = None if not self.answers_blink else fl.klipper_vlq(302) + fl.klipper_vlq(10000)
+        elif msgid == 81:
+            raw = self.uid_answer if self.uid_answer is not None else struct.pack("<3I", *self.uid)
+            out = fl.klipper_vlq(304) + bytes([len(raw)]) + raw
         elif msgid == 80 and self.has_enter:
             out = None
             if self.enter_accepted is not None:
@@ -324,6 +342,12 @@ class SimUnit:
 
     def _app(self) -> bool:
         return self.state == "factory"
+
+    def _original_baud(self) -> int:
+        """The baud the original protocol is spoken at now: the factory firmware's, or the
+        bootloader's while it copies an image or waits in recovery."""
+        busy = self.busy_until is not None and not self._lingering()
+        return fl.BAUD if self._app() and not busy else self.boot_baud
 
     def _lingering(self) -> bool:
         """The old factory application still runs after the finish."""
@@ -377,7 +401,7 @@ class SimUnit:
         others = [(0x44440000 + i, 0x55550000 + i, 0x66660000 + i) for i in range(chained)]
         return b"".join(
             reply(addr, f.seq, f.cmd, b"".join(fl.pb_uint(n + 1, u) for n, u in enumerate(uid)))
-            for uid in [UID, *others]
+            for uid in [self.uid, *others]
         )
 
     def _motor_status(self, addr: int, f: fl.Frame) -> bytes | None:
@@ -476,6 +500,7 @@ class SimHost:
         self.running = True
         self.moonraker_up = True
         self.printing = False
+        self.reports_uid = True  # the host module reports the unit's uid in its status
         self.refuse_restore = False
         # how a refusal reaches the tool: "error" — a G-code error, which Moonraker answers as an
         # HTTP error and Klipper also prints as a `!!` line; "console" — the `!!` line alone (a
@@ -552,6 +577,8 @@ class SimHost:
         }
         if self.configured and self.klippy_state() == "ready":
             status[section] = {"version": self.unit.ace2k_version}
+            if self.reports_uid:
+                status[section]["uid"] = struct.pack("<3I", *self.unit.uid).hex()
             if self.unit_name is not None:
                 status["ace2k other"] = {"version": "0.0.1-other"}
         return status
@@ -706,6 +733,7 @@ def args(image: Path | None, tmp: Path, **kw: object) -> SimpleNamespace:
         yes=False,
         config_follows=False,
         identify=False,
+        boot_baud=None,
     )
     base.update(kw)
     return SimpleNamespace(**base)

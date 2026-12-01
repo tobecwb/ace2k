@@ -25,6 +25,7 @@ from .base import (
 from .host import klipper_view, same_device
 from .klipper import ACE2K_BAUD, KlipperUnit
 from .wire import (
+    BAUD,
     CMD_GET_INFO,
     EXIT_OK,
     EXIT_UNVERIFIED,
@@ -34,6 +35,8 @@ from .wire import (
     Seen,
     Unit,
     classify,
+    read_uid,
+    uid_key,
 )
 
 if TYPE_CHECKING:
@@ -230,6 +233,7 @@ class Verify(FlasherBase):
                         "finds recovery and writes the image again."
                     )
                 self.d.clock.sleep(1.0)
+            self._check_written_id(unit.uid(dictionary))
         finally:
             close_quietly(link)
         self.out(f"ace2k {version} answers and stored its proof: it stays.")
@@ -301,6 +305,17 @@ class Verify(FlasherBase):
                 "Power-cycle the unit, then run the same command again."
             )
 
+    def _factory_id(self, unit: Unit) -> str | None:
+        """Read the id of the factory firmware that answers after the update, or None.
+
+        As with the calibration, the flash is already verified, so a failed read is not a
+        failure: _check_written_id warns that the id was not checked.
+        """
+        try:
+            return uid_key(read_uid(unit))
+        except (RefusedError, LinkError):
+            return None
+
     def _verify_factory(self, unit: Unit, image: Image) -> int:
         """Check that the factory firmware answers with the image's version.
 
@@ -309,6 +324,8 @@ class Verify(FlasherBase):
         """
         if self.target is not None and self.target.kind == "factory":
             self._old_firmware_let_go(unit, self.target)
+        if self.link_baud != BAUD:  # written to recovery at another baud: the new one runs at BAUD
+            unit = self._reopen_at(BAUD)
         want = image.version.lstrip("Vv")
         last: list[Seen | None] = [None]
 
@@ -327,6 +344,7 @@ class Verify(FlasherBase):
         if got.lstrip("Vv") != want:
             raise RefusedError(f"The factory firmware answers with {got}, not {image.version}")
         self.out(f"The factory firmware answers: {got}.")
+        self._check_written_id(self._factory_id(unit))
         try:  # the flash is verified, so a calibration that cannot be read is only a warning
             self._save_calibration(unit, compare=True)
         except (RefusedError, LinkError) as e:

@@ -9,7 +9,11 @@ direction:
 - out of the bootloader's recovery mode.
 
 The tool speaks the original Anycubic protocol at 230400 baud. It reaches the unit's RS-485 host
-port through the USB adapter inside the unit's own cable. [hakimio](https://github.com/hakimio)
+port through the USB adapter inside the unit's own cable. The bootloader's recovery mode runs at
+230400 baud on most units and at 1000000 baud on some, and both report the same bootloader
+version. So the tool looks for recovery at 230400 baud first, then at 1000000 baud. To look for
+recovery at one baud only, give it with `--boot-baud`, for example `--boot-baud 1000000`. If
+recovery then answers at 230400 baud instead, the tool stops before it writes anything. [hakimio](https://github.com/hakimio)
 worked out this update sequence and published it first. The manual procedure below still uses his
 updater (<https://gist.github.com/hakimio/39c71fa7174e699c6470b7c79323b189>).
 
@@ -187,7 +191,10 @@ What it does, in order:
      writes it (step 8), so no unit waits for Klipper.
 3. **Identifies the unit.** It acts only on what it identified:
    - ace2k: Klipper reports it on that port.
-   - The factory firmware, or the bootloader's recovery: they answer on the port.
+   - The factory firmware, or the bootloader's recovery: they answer on the port. The factory
+     firmware answers at 230400 baud. Recovery answers at 230400 or 1000000 baud, or only at the
+     `--boot-baud` you gave. When it answers at 1000000 baud, the tool says so, and writes the
+     image at that baud.
    - A first install: Klipper is running but not ready, with `[ace2k]` on that port, because the
      unit still runs the factory firmware. Stopping Klipper is then part of the plan, whether or
      not Klipper holds the port at that moment.
@@ -202,7 +209,10 @@ What it does, in order:
 4. **Shows the plan and asks** `Proceed? [y/N]`. `--yes` skips the question.
 5. **Keeps the calibration**, when the unit runs the factory firmware. The unit's id and its
    `GET_MOTOR_STATUS` go to `ace-calibration-<unit id>-<date-time>.txt` in `--calibration-dir`
-   (default: the current directory).
+   (default: the current directory). The file name writes the id as the original protocol gives
+   it: three groups of 4 bytes, each with its last byte first. `ACEK_STATUS` and the id check in
+   step 7 write the same 12 bytes in the order they lie in the chip. So the same unit's id has
+   its digits in another order there.
 6. **From ace2k, puts the unit in recovery and stops Klipper.**
    - It reads the list of commands Klipper knows (Moonraker's `/printer/gcode/help`). It sends
      `ACEK_RESTORE_STOCK` when the list has it. A host module up to v0.12.0-rc.1 lists the old
@@ -220,8 +230,17 @@ What it does, in order:
      `--klipper-stop` / `--klipper-start`.
    - It waits up to 15 s for Klipper to notice the reset.
 7. **Writes the image** (about 20 s for ace2k, 30 s for the factory image). Just before it
-   writes, it checks again that no other program opened the port.
-8. **Checks the result.**
+   writes, it checks again that no other program opened the port. It also checks that the unit
+   about to be written is the unit asked. Every unit has its own device id (`ACEK_STATUS` shows
+   it). Before the reset, the tool takes the id of the unit asked from Klipper, or from ace2k
+   itself over the cable. Then it reads the id of the unit in recovery. When the two differ, for
+   example because another unit was left in recovery on that port, it stops and writes nothing:
+   `The unit on <port> is <id>, not the unit asked (<id>)`. When nothing gave the id before, as
+   for a unit that was already in recovery, the tool prints the id and goes on.
+8. **Checks the result.** The new firmware must answer with the same device id as the unit
+   written. Another id is a failure: `After the write, the unit on <port> answers as <id>`. When
+   the new firmware does not give its id (an ace2k older than its id call, or a lost reply), a
+   warning says that the unit written was not checked, and the run goes on.
    - **ace2k:** the bootloader no longer answers. The tool then asks the new image for its
      version itself, as Klipper does at connect (its dictionary, then `ace2k_version`, at 250000
      baud). That answer is the image's link proof: a proven image never goes back to recovery on
@@ -359,6 +378,10 @@ These steps are what the tool does, done by hand. Use them when the tool cannot 
 Every flow on this page has been run on a real unit, and the durations given are the ones measured
 there. Below, `PORT` is the USB adapter's serial device, and the updater is hakimio's
 `ace2-ota-update.py`.
+
+The updater speaks 230400 baud only. On a unit whose bootloader runs at 1000000 baud, it works
+with the factory firmware but gets no answer from recovery. For such a unit, use `ace2k_flash.pyz`
+for every step that writes to recovery.
 
 ### Before anything: keep the unit's calibration
 

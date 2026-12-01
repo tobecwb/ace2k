@@ -20,15 +20,19 @@ from typing import TYPE_CHECKING
 from . import host  # host.port_holders, looked up at the call: one place for the tests to patch
 from .host import RESTORE_COMMAND, SERVICE_TIMEOUT_S
 from .wire import (
+    BAUD,
+    BOOT_BAUDS,
     RefusedError,
     Seen,
     Unit,
     calibration_files,
     calibration_text,
     count_units,
+    identify,
     parse_calibration,
     read_calibration,
     read_uid,
+    uid_key,
 )
 
 if TYPE_CHECKING:
@@ -124,6 +128,7 @@ class FlasherBase:
         self.restart_ok = True  # Klipper may be started again at exit
         self.service: Service | None = None
         self.link: LinkProto | None = None  # the unit's port, while it is open
+        self.link_baud = BAUD  # the baud self.link was opened at
         self.update_started = False
         self.written = False  # the update was written whole and its finish sent
         # What ran on the unit when the update started: the factory firmware or recovery
@@ -141,6 +146,9 @@ class FlasherBase:
         self.restore_name = RESTORE_COMMAND
         self.unit_name: str | None = None  # the [ace2k <name>] of the unit, once Klipper says
         self.by_cable = False  # ace2k_bootloader_enter was sent; recovery has not answered yet
+        # The device id of the unit asked, read from what ran before the reset (Klipper's status
+        # or ace2k over the cable); then the id read before the write, checked after it.
+        self.expected_uid: str | None = None
 
     def _wait(self, seconds: float, done: Callable[[], bool]) -> bool:
         """Poll done until it is true or the time runs out.  Return whether it became true."""
@@ -264,8 +272,8 @@ class FlasherBase:
         if answer.strip().lower() not in ("y", "yes"):
             raise RefusedError("Not confirmed; nothing changed.")
 
-    def _open_unit(self, port: str, reset: bool = False) -> Unit:
-        """Open the unit's port.
+    def _open_unit(self, port: str, reset: bool = False, baud: int = BAUD) -> Unit:
+        """Open the unit's port at baud.
 
         reset is True when the restore command already reset the unit.  Then a refusal says
         that the unit is in recovery.
@@ -277,12 +285,107 @@ class FlasherBase:
             )
         self.reset = reset
         try:
-            self.link = self.d.open_link(port)
+            self.link = self.d.open_link(port, baud)
         except RefusedError as e:
             if not reset:
                 raise
             raise RefusedError(f"{e}." + self._reset_note()) from None
+        self.link_baud = baud
         return Unit(self.link, self.d.clock)
+
+    def _boot_bauds(self) -> tuple[int, ...]:
+        """The bauds the bootloader's recovery is looked for at, in order: --boot-baud only, or
+        BAUD then BOOT_BAUD_FAST."""
+        return (self.args.boot_baud,) if self.args.boot_baud else BOOT_BAUDS
+
+    def _boot_bauds_text(self) -> str:
+        """The bauds recovery was looked for at, for a message: "230400 or 1000000"."""
+        return " or ".join(str(b) for b in self._boot_bauds())
+
+    def _identify_unit(self, port: str, reset: bool = False) -> tuple[Unit, Seen | None]:
+        """Open the port and find what answers: the factory firmware or recovery, or None.
+
+        The factory firmware answers at BAUD, so BAUD is always tried first.  Recovery answers
+        at the bootloader's baud, which is BAUD on most units and BOOT_BAUD_FAST on some: each
+        of _boot_bauds is tried in turn.  Recovery that answers at BAUD when --boot-baud names
+        another baud is refused.  The port is left open at the baud of the last try.
+        """
+        bauds = self._boot_bauds()
+        unit: Unit | None = None
+        for baud in (BAUD, *(b for b in bauds if b != BAUD)):
+            if unit is not None:
+                close_quietly(unit.link)
+                self.link = None
+            unit = self._open_unit(port, reset, baud)
+            seen = identify(unit)
+            if seen is None:
+                continue
+            if seen.kind == "factory" or baud in bauds:
+                if seen.kind == "recovery" and baud != BAUD:
+                    self.out(f"The bootloader answers at {baud} baud, not {BAUD}.")
+                return unit, seen
+            why = (
+                f"The bootloader's recovery answers on {port} at {BAUD} baud, not at the "
+                f"--boot-baud {self.args.boot_baud} given: run the tool again without --boot-baud"
+            )
+            raise RefusedError(
+                why + "." + self._reset_note() if reset else why + "; nothing changed"
+            )
+        assert unit is not None  # BAUD is always tried
+        return unit, None
+
+    def _reopen_at(self, baud: int) -> Unit:
+        """Close the unit's port after the write and open it again at baud."""
+        assert self.link is not None  # the port is open for the update
+        close_quietly(self.link)
+        self.link = None
+        try:
+            self.link = self.d.open_link(self.port, baud)
+        except RefusedError as e:
+            raise RefusedError(
+                f"{e}.  The image was written, but checking it was cut short: run the same "
+                "command again, and it finds what runs on the unit."
+            ) from None
+        self.link_baud = baud
+        return Unit(self.link, self.d.clock)
+
+    def _check_unit_id(self, unit: Unit) -> None:
+        """Read the id of the unit about to be written and refuse when it is not the unit asked.
+
+        With no id from before the reset, the id read here is the one checked after the write.
+        """
+        try:
+            got = uid_key(read_uid(unit))
+        except RefusedError as e:
+            why = f"The unit's id could not be read on {self.port} ({e}): nothing was written."
+            raise RefusedError(why + self._reset_note() if self.reset else why) from None
+        want = self.expected_uid
+        if want is not None and got != want:
+            why = (
+                f"The unit on {self.port} is {got}, not the unit asked ({want}): nothing was "
+                "written."
+            )
+            raise RefusedError(why + self._reset_note() if self.reset else why)
+        self.out(f"Unit id {got}: the unit asked." if want else f"Unit id {got}.")
+        self.expected_uid = got
+
+    def _check_written_id(self, got: str | None) -> None:
+        """Refuse when the firmware that answers after the write is another unit.
+
+        got is None when the new firmware does not give its id: then a warning says it was not
+        checked.
+        """
+        want = self.expected_uid
+        if got is None and want is not None:
+            self.out(
+                "Warning: the new firmware did not give its id: the unit written is not checked."
+            )
+        if got is None or want is None or got == want:
+            return
+        raise RefusedError(
+            f"After the write, the unit on {self.port} answers as {got}, not {want}: another "
+            "unit answers on this port.  Check which unit is on it."
+        )
 
     def _one_unit(self, unit: Unit, port: str, reset: bool = False) -> None:
         """Refuse unless exactly one unit answers DISCOVER on port.

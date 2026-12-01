@@ -327,6 +327,7 @@ class KlipperView:
     ace2k_port: str | None
     ace2k_version: str | None
     ace2k_unit: str | None = None  # the unit's name ([ace2k <name>]); None for [ace2k]
+    ace2k_uid: str | None = None  # the unit's device id, as the host module reports it
     # Several units and none chosen: each unit's name and its port
     ace2k_units: dict[str | None, str | None] = field(default_factory=dict)
 
@@ -397,13 +398,14 @@ def _short_name(section: str, default: str | None = None) -> str | None:
     return section.split(" ", 1)[1] if " " in section else default
 
 
-def _reported_version(status: Json, section: str) -> str | None:
-    """Return the version that Klipper's object for the unit section reports, or None."""
+def _reported(status: Json, section: str, key: str) -> str | None:
+    """Return a text that Klipper's object for the unit section reports (its version, its
+    uid), or None."""
     # The object's name keeps the config's spelling ("ace2k A").  The config lists it in lower
     # case.
     found: object = next((v for k, v in status.items() if k.lower() == section), {})
-    version = as_dict(found).get("version")
-    return version if isinstance(version, str) else None
+    value = as_dict(found).get(key)
+    return value if isinstance(value, str) else None
 
 
 def klipper_view(moonraker: MoonrakerProto, port: str | None = None) -> KlipperView:
@@ -439,8 +441,9 @@ def klipper_view(moonraker: MoonrakerProto, port: str | None = None) -> KlipperV
         printing=printing,
         ace2k_configured=True,
         ace2k_port=units[chosen],
-        ace2k_version=_reported_version(status, chosen),
+        ace2k_version=_reported(status, chosen, "version"),
         ace2k_unit=_short_name(chosen),
+        ace2k_uid=_reported(status, chosen, "uid"),
     )
 
 
