@@ -1,8 +1,11 @@
 # Changelog
 
-## Unreleased
+## v0.17.1 — 2026-12-01
 
-Flasher changes only. The firmware image and the host are the same as v0.17.0.
+Flasher changes only. The firmware image and the host are the same as v0.17.0, and the host
+interface stays at version 30. The reporter of issue #25 ran the new flasher on a unit whose
+bootloader runs at 1000000 baud: it found recovery at that baud, checked the unit's id and wrote
+the image.
 
 ### Fixed
 
