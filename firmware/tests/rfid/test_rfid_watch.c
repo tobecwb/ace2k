@@ -2576,10 +2576,10 @@ TEST(the_hosts_forget_clears_the_by_hand_mark)
     ace2k_rfid_watch_host_forget(&ww.w, 9); /* out of range: nothing */
 }
 
-/* Bench 2026-11-12: lane 2 is set by hand (the host restored its read after a restart) and
- * still.  Lane 1 loads, and a new UID enters: it can only be lane 1's, so it is taken at once,
- * with no confirmation. */
-TEST(beside_a_still_lane_set_by_hand_a_new_uid_is_the_loading_lanes_at_once)
+/* Lane 2 is set by hand (the host restored its read after a restart) and still.  Lane 1 loads,
+ * and a new UID enters.  The unit does not know lane 2's UID, so the new one is only a candidate:
+ * it is lane 1's once it follows lane 1's reversals. */
+TEST(beside_a_still_lane_set_by_hand_a_new_uid_is_the_loading_lanes_once_it_follows)
 {
     struct wworld ww;
     ww_init(&ww);
@@ -2591,13 +2591,42 @@ TEST(beside_a_still_lane_set_by_hand_a_new_uid_is_the_loading_lanes_at_once)
     ww.own_um_s[0] = 20000;
     struct ace2k_rfid_event e;
     bool got = false;
-    for (int i = 0; i < 1000 && !got; i++) {
+    bool confirmed = false;
+    for (int i = 0; i < 4000 && !got; i++) {
         got = ww_drive_until(&ww, &lt, 1, ACE2K_RFID_EV_TAG, 1, &e);
-        ASSERT_EQ(ace2k_rfid_watch_confirm_bits(&ww.w), 0);
+        confirmed = confirmed || ace2k_rfid_watch_confirm_bits(&ww.w) != 0;
     }
     ASSERT_TRUE(got);
+    ASSERT_TRUE(confirmed);
     ASSERT_EQ(e.lane, 0);
     ASSERT_TRUE(memcmp(e.tag.uid, ua, 4) == 0);
+    ASSERT_TRUE(ww.w.l[1].by_hand);
+}
+
+/* Field report (lane 1 reported lane 2's tag after a restart).  Lane 2 is set by hand and
+ * still, and its tag sits at the edge of the field: it drops out and back every 5 s.  Lane 1
+ * loads.  Each return enters the field while lane 1 moves, but lane 2's tag never follows lane 1's
+ * reversals, so it is never lane 1's. */
+TEST(beside_a_still_lane_set_by_hand_its_tag_at_the_edge_is_not_the_loading_lanes)
+{
+    struct wworld ww;
+    ww_init(&ww);
+    struct ftag *edge = tag_b(&ww, ub, true);
+    ww.in.insert = 0x03;
+    ww_steps(&ww, 1);
+    ace2k_rfid_watch_set_by_hand(&ww.w, 1);
+    ww.in.loading = 0x01;
+    ww.own_um_s[0] = 20000;
+    ww_drive(&ww, NULL, 0, 30);
+    for (int i = 0; i < 4000; i++) {
+        if (i % 500 == 0) {
+            edge->absent = (bool)!edge->absent;
+        }
+        ww_drive(&ww, NULL, 0, 1);
+        struct ace2k_rfid_event e;
+        ASSERT_TRUE(!ww_next(&ww, ACE2K_RFID_EV_TAG, &e));
+    }
+    ASSERT_TRUE(!ww.w.l[0].has_tag);
     ASSERT_TRUE(ww.w.l[1].by_hand);
 }
 
@@ -3550,6 +3579,31 @@ TEST(a_return_after_a_full_turn_backwards_is_the_lanes)
     struct ace2k_rfid_event e;
     ASSERT_TRUE(ww_until(&ww, ACE2K_RFID_EV_TAG, 30, &e));
     ASSERT_EQ(e.lane, 0);
+}
+
+/* Outside a load, beside a still lane set by hand, a UID that enters while lane 1 moves is not
+ * lane 1's: the unit does not know lane 2's UID.  It is lane 1's when it comes back after a full
+ * turn of lane 1, as beside any lane that was not read. */
+TEST(beside_a_still_lane_set_by_hand_passive_watching_needs_a_full_turn)
+{
+    struct wworld ww;
+    ww_init(&ww);
+    struct ftag *t = tag_b(&ww, ua, false);
+    ww.in.insert = 0x03;
+    ww_steps(&ww, 1);
+    ace2k_rfid_watch_set_by_hand(&ww.w, 1);
+    ww.in.moving = 0x01;
+    ww_steps(&ww, 30);
+    t->absent = false; /* it enters */
+    struct ace2k_rfid_event e;
+    ASSERT_TRUE(!ww_until(&ww, ACE2K_RFID_EV_TAG, 30, &e));
+    t->absent = true;
+    ww_steps(&ww, 40); /* it left */
+    ww_travel(&ww, 0, ACE2K_RFID_PASSIVE_MIN_UM, 30);
+    t->absent = false;
+    ASSERT_TRUE(ww_until(&ww, ACE2K_RFID_EV_TAG, 30, &e));
+    ASSERT_EQ(e.lane, 0);
+    ASSERT_TRUE(ww.w.l[1].by_hand);
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
