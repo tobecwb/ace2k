@@ -66,10 +66,9 @@ enum ace2k_rfid_claim {
  * neighbour's bay brings one in too.
  * - The lane's own known UID is the lane's.
  * - With the neighbour read, a UID that enters while the lane moves is the lane's.  The
- *   neighbour's spool holds the neighbour's tag, so a new one can only be the lane's.  So it is
- *   with the neighbour set by hand and still: its strand never left, and its tag at rest does not
- *   enter.  A neighbour set by hand that moves (a print) may turn its tag in, so then the rules
- *   below apply.
+ *   neighbour's spool holds the neighbour's tag, so a new one can only be the lane's.  A neighbour
+ *   set by hand is not read: the unit does not know its UID, and its tag at the edge of the field
+ *   drops out and enters again while the lane moves.  So the rules below apply to it.
  * - In the feed's load, a UID that enters while the lane moves is a candidate.  The feed reverses
  *   the lane, and the UID is the lane's once it follows (watch_confirm.c).  A UID that leaves
  *   while the lane moves is a candidate too (ace2k_rfid_watch_inventory_done).
@@ -89,10 +88,6 @@ static enum ace2k_rfid_claim claims(const struct ace2k_rfid_watch *self, uint8_t
         return ACE2K_RFID_CLAIM_NONE;
     }
     if (self->l[n].state == ACE2K_RFID_READ) {
-        return ACE2K_RFID_CLAIM_TAKE;
-    }
-    if (self->l[n].by_hand && !ace2k_rfid_watch_bit(in->moving, n)) {
-        /* The neighbour set by hand and still: its tag, at rest, does not enter. */
         return ACE2K_RFID_CLAIM_TAKE;
     }
     if (ace2k_rfid_watch_bit(in->loading, lane)) {

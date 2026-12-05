@@ -1140,9 +1140,11 @@ spools ended swapped. Take a lane *m* whose neighbour on the same reader is *n*:
    and a set by hand wins over the antenna: the tag of that spool is ignored until the strand
    leaves. When *n* is defined by a read, *n*'s UID is excluded from *m*, and any other UID that
    enters while *m* moves is *m*'s at once, with no confirmation: the user's spool on *n*'s bay is
-   *n*'s, so a new one can only be *m*'s. So it is when *n* is set by hand and still: its tag, at
-   rest, does not enter. A set-by-hand *n* that moves (a print) may turn its tag in, so rules 2
-   and 3 apply then;
+   *n*'s, so a new one can only be *m*'s. A set-by-hand *n* is not read: the unit does not know
+   its UID, and its tag at the edge of the field drops out and enters again while *m* moves. So
+   rules 2 and 3 apply then, still or moving (after v0.17.1; up to it, a new UID beside a still
+   set-by-hand *n* was *m*'s at once, and a field report showed *n*'s own tag, restored after a
+   restart, taken by *m* that way);
 2. **Confirmation by following**, where the unit drives the lane (the load and the tie-break). When
    *n* is not defined by a read, a UID seen while *m* moves is *m*'s only after it follows *m*'s
    reversal: *m* goes back until the reading changes (the tag leaves, or a tag that had left comes

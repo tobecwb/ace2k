@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A lane no longer takes the tag of a neighbour set by hand.** After a restart, the host gives
+  a full bay its last read back and sets it by hand on the unit. The unit does not know that
+  bay's tag. When the tag sits at the edge of the field, it drops out and comes back. If the lane
+  beside it was loading at that moment, the lane took the tag at once (issue #31). Now a new tag
+  beside a lane set by hand must follow the loading lane back and forth before it is taken, as
+  beside any lane that was not read.
+
 ## v0.17.1 — 2026-12-01
 
 Flasher changes only. The firmware image and the host are the same as v0.17.0, and the host
