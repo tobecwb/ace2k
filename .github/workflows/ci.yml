@@ -82,7 +82,7 @@ jobs:
       - run: make -C firmware flag-check
       - run: make -C firmware host-bundle
       - run: cd firmware/build && sha256sum ace2k-*.bin ace2k-*.dict ace2k-host-*.tar.gz > SHA256SUMS
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           draft: true
           prerelease: ${{ contains(github.ref_name, '-') }}
